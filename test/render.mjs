@@ -1219,12 +1219,12 @@ group("1.4.4 架构不匹配：不再三头不落，状态栏说清「无需更�
   const statusLine = byClass(t, "appupd-status-strong").map(textOf).join(" ");
   ok(statusLine.includes("3 个应用"), "状态栏总数正确", statusLine);
   ok(statusLine.includes("1 个可更新"), "可更新条数不再把架构不匹配算进去", statusLine);
-  ok(/架构不匹配/.test(statusLine), "状态栏点明「架构不匹配本机」", statusLine);
-  ok(/无需更新/.test(statusLine), "状态栏说明架构不匹配无需更新", statusLine);
+  ok(/架构不适用/.test(statusLine), "状态栏点明「架构不适用本机」", statusLine);
+  ok(/已排除/.test(statusLine), "状态栏说明架构不适用已被排除", statusLine);
 
   // ② 架构不匹配行有自己的状态文案，不再谎称「未收录」
-  const states = byClass(t, "appupd-state-manual").map(textOf);
-  ok(states.includes("架构不匹配"), "架构不匹配行显示「架构不匹配」", states);
+  const states = byClass(t, "appupd-state-none").map(textOf);
+  ok(states.includes("架构不适用"), "架构不匹配行显示「架构不适用」", states);
   ok(!byClass(t, "appupd-state-none").map(textOf).includes("未收录"), "不再把架构不匹配行混进「未收录」");
 
   // ③ 该行不可勾选（不进「全部更新」）
@@ -1235,7 +1235,16 @@ group("1.4.4 架构不匹配：不再三头不落，状态栏说清「无需更�
   });
   ok(!archBox || archBox.props.disabled === true, "架构不匹配行的勾选框被禁用", archBox && archBox.props.disabled);
 
-  // ④ 「需手动」分段收下它，「仅可更新」里没有它
+  // ④ 架构不适用有独立分段；「仅可更新」与「需手动」都不收它
+  const archBtn = byClass(t, "appupd-seg-btn").find((b) => textOf(b) === "架构不适用");
+  if (archBtn) {
+    await archBtn.props.onClick();
+    await tick();
+    t = rt.render();
+    await tick();
+    const names = byClass(t, "appupd-name").map(textOf);
+    ok(names.some((n) => /Visual C\+\+|VCRedist/.test(n)), "「架构不适用」分段收下该行", names);
+  }
   const manualBtn = byClass(t, "appupd-seg-btn").find((b) => textOf(b) === "需手动");
   if (manualBtn) {
     await manualBtn.props.onClick();
@@ -1243,7 +1252,7 @@ group("1.4.4 架构不匹配：不再三头不落，状态栏说清「无需更�
     t = rt.render();
     await tick();
     const names = byClass(t, "appupd-name").map(textOf);
-    ok(names.some((n) => /Visual C\+\+|VCRedist/.test(n)), "「需手动」分段收下架构不匹配行", names);
+    ok(!names.some((n) => /Visual C\+\+|VCRedist/.test(n)), "「需手动」不再收架构不匹配行", names);
   }
   const allBtn = byClass(t, "appupd-seg-btn").find((b) => textOf(b) === "全部");
   if (allBtn) { await allBtn.props.onClick(); await tick(); t = rt.render(); await tick(); }
