@@ -2292,7 +2292,72 @@ group("1.5.0：下载阶段推进进度（源码断言）");
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/engine.js"), "utf8");
   ok(/phase: "download"/.test(src), "下载阶段上报 phase=download");
   ok(/phase: "install"/.test(src), "安装阶段上报 phase=install");
-  ok(/onProgress\(\{ running: true, total: queue.length, done: dlDone/.test(src), "下载阶段用 dlDone 推进 done");
+  ok(/emitProgress\(\{ phase: "download"/.test(src), "下载阶段通过 emitProgress 推进进度");
+  ok(/st\.dl = 1/.test(src), "下载结束时把该应用的下载权重走满");
+}
+
+
+group("1.5.1：进度模型（下载与安装合成一条总进度）");
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/engine.js"), "utf8");
+  const cli = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/client.js"), "utf8");
+
+  /* ① 权重常量与合成公式：下载 45% + 安装 55% */
+  ok(/ITEM_DOWNLOAD_WEIGHT = 0\.45/.test(src), "下载占单应用进度的 45%");
+  ok(/ITEM_DOWNLOAD_WEIGHT \* Math\.min\(1, Math\.max\(0, st\.dl\)\)/.test(src), "总进度按 dl 权重累加");
+  ok(/1 - ITEM_DOWNLOAD_WEIGHT/.test(src), "安装占剩余权重");
+
+  /* 复刻同一公式，验证几个关键时刻的百分比 */
+  const W = 0.45;
+  const calc = (items) => Math.round((items.reduce((s, it) => s + W * it.dl + (1 - W) * it.inst, 0) / items.length) * 100);
+  ok(calc([{ dl: 0, inst: 0 }, { dl: 0, inst: 0 }]) === 0, "未开始 = 0%");
+  ok(calc([{ dl: 1, inst: 0 }, { dl: 0, inst: 0 }]) === 23, "两个应用下载完一个 = 23%（而不是 50%）", calc([{ dl: 1, inst: 0 }, { dl: 0, inst: 0 }]));
+  ok(calc([{ dl: 1, inst: 1 }, { dl: 0, inst: 0 }]) === 50, "一个应用完整结束 = 50%");
+  ok(calc([{ dl: 1, inst: 0 }, { dl: 1, inst: 0 }]) === 45, "两个都下完、尚未安装 = 45%");
+  ok(calc([{ dl: 1, inst: 1 }, { dl: 1, inst: 1 }]) === 100, "全部完成 = 100%");
+  /* 关键：下载阶段不再恒为 0 */
+  const half = calc([{ dl: 0.5, inst: 0 }, { dl: 0.5, inst: 0 }]);
+  ok(half > 0 && half < 45, "下载进行中进度条会动（旧实现恒为 0）", half);
+
+  /* ② 下载字节进度必须真的接进 onProgress */
+  ok(/reportItemBytes/.test(src), "引擎有字节进度上报函数");
+  ok(/onBytes: \(\{ loaded, total \}\) => reportItemBytes\(id, loaded, total\)/.test(src), "下载回调接进 reportItemBytes");
+  ok(/bytesLoaded: sumLoaded/.test(src) && /bytesTotal: sumTotal/.test(src), "进度事件带（合计）字节字段");
+  ok(/speedBps: Math\.round\(sumRate\)/.test(src), "进度事件带（合计）速率");
+
+  /* ③ 节流：不能每个 chunk 都写盘 */
+  ok(/byteThrottle/.test(src) && /now - prev < 200/.test(src), "字节进度按 200ms 节流");
+  const ix = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/index.js"), "utf8");
+  ok(/index_lastProgressSave/.test(ix), "进度写盘有节流变量");
+  ok(/phaseChanged \|\| pctChanged \|\| due/.test(ix), "写盘只在阶段/百分比/超时变化时触发");
+
+  /* ④ 失败项也要把权重走满，否则总进度永远差一截 */
+  ok(/下载完成（无论成败）都把这 45% 走满/.test(src), "下载失败也会补满该应用的下载权重");
+  ok(/st\.inst = 1/.test(src), "安装结束（无论成败）把安装权重走满");
+  ok(/percent: 100/.test(src), "收尾显式置 100%");
+
+  /* ⑤ 界面：阶段标签 / 副行 / 两段式进度条 */
+  ok(/appupd-phase-download/.test(cli) && /appupd-phase-install/.test(cli), "界面有下载/安装阶段徽标");
+  ok(/正在下载 /.test(cli) && /正在安装 /.test(cli), "标题按阶段切换文案");
+  ok(/appupd-progress-sub/.test(cli), "有副行显示字节与速率");
+  ok(/fmtMB\(loaded\)/.test(cli), "副行显示已下载/总大小");
+  ok(/fmtSpeed\(speed\)/.test(cli), "副行显示实时速率");
+  ok(/appupd-progress-partial/.test(cli), "当前应用有半透明进行中段");
+  ok(/aria-valuenow/.test(cli), "进度条带无障碍进度语义");
+  ok(/剩余约 /.test(cli), "下载阶段给出剩余时间");
+
+  /* ⑦ 并发下载必须报合计，否则副行数字在两条流之间来回横跳（实测踩过） */
+  ok(/sumLoaded \+= v\.loaded/.test(src), "字节进度按「所有在飞下载合计」上报");
+  ok(/sumTotal \+= v\.total/.test(src), "总字节也按合计上报");
+  ok(/activeDownloads/.test(src), "跟踪在飞下载集合");
+  ok(/const firstActive = \[\.\.\.activeDownloads\]\[0\]/.test(src), "并发时标题固定在最早那一条，不来回换名");
+  ok(/finishItemDownload/.test(src), "下载结束时把该项移出在飞集合");
+  ok(!/const pct = t > 0 \? Math\.max\(0, Math\.min\(100, Math\.round\(\(d \/ t\) \* 100\)\)\) : 0;/.test(cli), "不再只用 done/total 算百分比");
+
+  /* ⑥ state 默认值与初始化都要带新字段 */
+  const st = defaultState();
+  ok(st.update.percent === 0 && st.update.phase === "", "state 默认带 percent/phase", st.update);
+  ok(defaultState().update.bytesLoaded === 0 && defaultState().update.bytesTotal === 0, "state 默认带字节字段");
 }
 
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);
