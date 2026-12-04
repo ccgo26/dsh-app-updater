@@ -381,7 +381,11 @@ tree = rt.render();
 group("设置面板与列宽手柄");
 ok(byClass(tree, "appupd-panel").length === 1, "渲染出插件设置面板");
 const switches = byClass(tree, "appupd-switch");
-ok(switches.length === 7, "渲染出 7 个设置开关（Windows：不含 macOS 专属项）", switches.length);
+ok(switches.length === 8, "渲染出 8 个设置开关（Windows：不含 macOS 专属项）", switches.length);
+ok(
+  byClass(tree, "appupd-field-label").map(textOf).includes("多线程下载安装包"),
+  "1.5.0：Windows 显示「多线程下载安装包」开关"
+);
 
 group("设置面板按平台显示开关");
 {

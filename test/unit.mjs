@@ -8,6 +8,7 @@
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
+import http from "node:http";
 import { basename, dirname, join } from "node:path";
 
 import {
@@ -19,8 +20,18 @@ import {
   sliceByWidth,
 } from "../lib/winget.js";
 import { compareVersions, isNewer, looksLikeVersion, splitVersion, compareTails, normalizeVersionKey } from "../lib/version.js";
-import { parseInstallerManifest, splitSwitchArgs, defaultSilentArgs, resolveInstallArgs, parseBrewCaskVersions, parseBrewOutdated, findBrew, isArchNotFoundError, explainInstallerExitCode, evaluateUpdateResult, findEdgeUpdate, updateHintFor, pickInstallerSha256, verifyInstallerHash, sha256File, classifyWingetError, isSourceLevelFailure, formatFallbackError, idArchSuffix, archMismatchFor, humanizeMissingAppError, humanizeBrewError, isRetryableDownloadError, isWingetSuccessOutput, wingetFallbackOutcome } from "../lib/engine.js";
+import { parseInstallerManifest, splitSwitchArgs, defaultSilentArgs, resolveInstallArgs, parseBrewCaskVersions, parseBrewOutdated, findBrew, isArchNotFoundError, explainInstallerExitCode, evaluateUpdateResult, findEdgeUpdate, updateHintFor, pickInstallerSha256, verifyInstallerHash, sha256File, classifyWingetError, isSourceLevelFailure, formatFallbackError, idArchSuffix, archMismatchFor, humanizeMissingAppError, humanizeBrewError, isRetryableDownloadError, isWingetSuccessOutput, wingetFallbackOutcome, archIsRunnable, chooseCompatibleArch, pickInstallerBlock, manifestArches, parseWingetShow, isInstallerNoise, pickInstallerFailureLine, clampThreads } from "../lib/engine.js";
 import { isDownloadSource403, sourceFailedIds, sourceRecoveredIds, mergeSourceFailures, applySourceFailure, MAX_SOURCE_FAILURES } from "../lib/source-failures.js";
+import {
+  planSegments,
+  isHttpUrl,
+  canMultipart,
+  describeDownload,
+  downloadFile,
+  DEFAULT_THREADS,
+  MIN_SEGMENT_BYTES,
+  MIN_MULTIPART_BYTES,
+} from "../lib/multipart.js";
 import { psQuote, ELEVATION_CANCELLED, isElevated } from "../lib/elevate.js";
 import {
   applicationDirs,
@@ -465,7 +476,10 @@ ok(evaluateUpdateResult({ before: "1.2.0", after: "1.2.0", target: "" }).changed
 
 group("安装器退出码 → 人话");
 ok(explainInstallerExitCode(1603, "").includes("1603"), "1603 给出可读解释");
-ok(explainInstallerExitCode(1603, "first line\nsecond line") === "first line", "有输出时优先用输出的首行");
+/* 1.5.0 起：只有「明确的失败行」才作为错误原因；安装器的过程行（文件名 /
+   INFO 日志）不再被当错误透出（QQ 的 HumorSetup 安装器实测会打一堆文件名到 stdout）。 */
+ok(explainInstallerExitCode(1603, "Installing files\nError: 权限不足，无法写入") === "Error: 权限不足，无法写入", "有失败行时用失败行");
+ok(explainInstallerExitCode(1603, "licensenew_QQ_2052.rtfarkHTTPClient.dll") === "安装程序返回 1603（安装失败：常见原因是权限不足、文件被占用或已装其它版本；MSI 详情见日志）", "纯安装器噪声不当作错误原因");
 ok(explainInstallerExitCode(9999, "") === "安装程序退出码 9999", "未知退出码原样透出");
 
 group("Edge 自带更新服务定位");
@@ -1928,6 +1942,358 @@ group("1.4.3：winget 兜底成功文案识别");
   ok(!/已成功安装/.test(classifyWingetError("已成功安装")), "classifyWingetError 不再把成功行当错误原因");
 }
 
-/* ---------------- 结果 ---------------- */
+
+/* ================================================================== *
+ * 1.5.0：多线程下载 / 架构向下兼容 / 安装器噪声过滤
+ * ================================================================== */
+
+group("1.5.0：分段规划（16 连接，按体积收敛）");
+{
+  ok(DEFAULT_THREADS === 16, "默认 16 线程", DEFAULT_THREADS);
+  const segs = planSegments(385777208, 16);
+  ok(segs.length === 16, "368 MB 切成 16 段", segs.length);
+  ok(segs[0][0] === 0, "首段从 0 开始");
+  ok(segs[segs.length - 1][1] === 385777208 - 1, "末段覆盖到最后一个字节");
+  let contiguous = true;
+  for (let i = 1; i < segs.length; i += 1) {
+    if (segs[i][0] !== segs[i - 1][1] + 1) contiguous = false;
+  }
+  ok(contiguous, "分段首尾相接，无空洞无重叠");
+  const covered = segs.reduce((n, [a, b]) => n + (b - a + 1), 0);
+  ok(covered === 385777208, "分段总字节等于文件大小", covered);
+
+  // 小文件不切碎：按 MIN_SEGMENT_BYTES 收敛，2 MB 最多 2 段
+  const tiny = planSegments(2 * 1024 * 1024, 16);
+  ok(tiny.length === 2, "2 MB 文件按 1 MB 粒度切成 2 段", tiny.length);
+  // 中等文件按 MIN_SEGMENT_BYTES 收敛
+  const mid = planSegments(MIN_SEGMENT_BYTES * 5, 16);
+  ok(mid.length === 5, "5 MB 按 1 MB 粒度切成 5 段", mid.length);
+  ok(planSegments(0, 16).length === 0, "0 字节不产生分段");
+  ok(planSegments(-1, 16).length === 0, "负数不产生分段");
+  ok(planSegments(NaN, 16).length === 0, "NaN 不产生分段");
+  ok(planSegments(385777208, 1).length === 1, "线程数 1 → 单段");
+  ok(planSegments(385777208, 0).length === DEFAULT_THREADS, "非法线程数回落默认值", planSegments(385777208, 0).length);
+  ok(planSegments(385777208, 9999).length <= 64, "线程数上限 64");
+}
+
+group("1.5.0：分段可用性判定（不支持就退单连接）");
+{
+  ok(isHttpUrl("https://a.com/x.exe") === true, "https 可用");
+  ok(isHttpUrl("http://a.com/x.exe") === true, "http 可用");
+  ok(isHttpUrl("file:///C:/x.exe") === false, "file:// 不走多线程");
+  ok(isHttpUrl("") === false, "空串不可用");
+  ok(isHttpUrl("not a url") === false, "垃圾串不可用");
+
+  ok(canMultipart({ "content-length": "1000", "accept-ranges": "bytes" }, 200) === true, "Accept-Ranges: bytes → 可分段");
+  ok(canMultipart({ "content-length": "1000" }, 206) === true, "206 响应 → 可分段");
+  ok(canMultipart({ "content-length": "1000" }, 200) === false, "没有 Accept-Ranges 且 200 → 不可分段");
+  ok(canMultipart({}, 200) === false, "没有 Content-Length → 不可分段");
+  ok(canMultipart({ "content-length": "0", "accept-ranges": "bytes" }, 200) === false, "长度为 0 → 不可分段");
+  ok(canMultipart({ "content-length": "1000", "accept-ranges": "none" }, 200) === false, "Accept-Ranges: none → 不可分段");
+  ok(MIN_MULTIPART_BYTES > 0 && MIN_SEGMENT_BYTES > 0, "阈值常量有效");
+}
+
+group("1.5.0：下载摘要文案");
+{
+  ok(describeDownload({ mode: "multipart", threads: 16 }, 16).includes("16"), "多线程摘要带连接数");
+  ok(describeDownload({ mode: "single", threads: 1 }, 16) === "单连接", "单连接摘要");
+  ok(describeDownload(null, 16) === "", "空结果返回空串");
+}
+
+group("1.5.0：多线程下载端到端（本地 HTTP 服务，不联网）");
+{
+  /* 每个位置写入「可自证的字节」：用 4 字节大端序号，使任意两段交换、重复、
+     错位都能被测出来（旧实现用共享文件指针追加，字节全对但顺序乱，只用 & 0xff
+     的模式会掩盖错位 —— 真实 CDN 上就因此出现过「大小对、SHA-256 错」）。 */
+  const body = Buffer.alloc(6 * 1024 * 1024, 0);
+  for (let i = 0; i + 4 <= body.length; i += 4) body.writeUInt32BE(i, i);
+
+  /* 分块慢发 + 可控延迟：delayFor(i) 返回该段的发送延迟。用来制造
+     「后面的段先落地」的乱序场景 —— 共享文件指针的写法在这种场景下会写出错位文件。 */
+  const makeServer = (supportRange, delayFor) => {
+    const server = http.createServer((req, res) => {
+      if (!supportRange) {
+        res.writeHead(200, { "Content-Length": String(body.length) });
+        res.end(body);
+        return;
+      }
+      const m = String(req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
+      if (!m) {
+        res.writeHead(200, { "Content-Length": String(body.length), "Accept-Ranges": "bytes" });
+        res.end(body);
+        return;
+      }
+      const start = Number(m[1] || 0);
+      const end = m[2] ? Number(m[2]) : body.length - 1;
+      const slice = body.subarray(start, end + 1);
+      const delay = typeof delayFor === "function" ? delayFor(Math.floor(start / (1024 * 1024))) : 0;
+      const send = () => {
+        res.writeHead(206, {
+          "Content-Range": `bytes ${start}-${end}/${body.length}`,
+          "Content-Length": String(slice.length),
+          "Accept-Ranges": "bytes",
+        });
+        /* 分成 64 KB 小块发，块间留一点时间，保证多个段真的交错在飞 */
+        let off = 0;
+        const step = 65536;
+        const pump = () => {
+          if (off >= slice.length) { res.end(); return; }
+          const part = slice.subarray(off, Math.min(off + step, slice.length));
+          off += part.length;
+          res.write(part);
+          setTimeout(pump, 1);
+        };
+        pump();
+      };
+      if (delay > 0) setTimeout(send, delay);
+      else send();
+    });
+    return server;
+  };
+
+  const withServer = async (supportRange, fn, delayFor, redirect) => {
+    const server = redirect
+      ? http.createServer((req, res) => {
+          /* /redirect/* → 302 到真实路径，模拟 GitHub Releases 的跳转链 */
+          if (req.url.startsWith("/redirect/")) {
+            res.writeHead(302, { Location: req.url.slice("/redirect".length) });
+            res.end();
+            return;
+          }
+          const m = String(req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
+          const start = m ? Number(m[1] || 0) : 0;
+          const end = m && m[2] ? Number(m[2]) : body.length - 1;
+          const slice = body.subarray(start, end + 1);
+          res.writeHead(206, {
+            "Content-Range": `bytes ${start}-${end}/${body.length}`,
+            "Content-Length": String(slice.length),
+            "Accept-Ranges": "bytes",
+          });
+          res.end(slice);
+        })
+      : makeServer(supportRange, delayFor);
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      return await fn(base);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  };
+
+  const tmpDir = mkdtempSync(join(tmpdir(), "dsh-multipart-"));
+  try {
+    // ① 支持 Range：走多线程，内容必须逐字节正确
+    await withServer(true, async (base) => {
+      const dest = join(tmpDir, "ranged.bin");
+      const logs = [];
+      const r = await downloadFile(`${base}/pkg.exe`, dest, { threads: 8, log: (lv, t) => logs.push(t) });
+      ok(r.ok === true, "支持 Range 时下载成功", r);
+      ok(r.mode === "multipart", "走多线程模式", r.mode);
+      const got = readFileSync(dest);
+      ok(got.length === body.length, "文件大小一致", got.length);
+      ok(got.equals(body), "内容逐字节一致（分段拼接顺序正确）");
+      ok(logs.some((t) => /多线程下载：\d+ 条连接/.test(t)), "日志报告连接数");
+    });
+
+    // ② 不支持 Range：自动退回单连接，结果仍正确
+    await withServer(false, async (base) => {
+      const dest = join(tmpDir, "norange.bin");
+      const r = await downloadFile(`${base}/pkg.exe`, dest, { threads: 8 });
+      ok(r.ok === true, "不支持 Range 时下载成功", r);
+      ok(r.mode === "single", "退回单连接模式", r.mode);
+      const got = readFileSync(dest);
+      ok(got.equals(body), "单连接结果内容一致");
+    });
+
+    // ③ 线程数 1 强制单连接
+    await withServer(true, async (base) => {
+      const dest = join(tmpDir, "single.bin");
+      const r = await downloadFile(`${base}/pkg.exe`, dest, { threads: 1 });
+      ok(r.ok === true && r.mode === "single", "线程数 1 时用单连接", r);
+    });
+
+    // ③.5 乱序：先到的段必须落在自己的偏移（共享文件指针会被测死）
+    await withServer(true, async (base) => {
+      const dest = join(tmpDir, "outoforder.bin");
+      const r = await downloadFile(`${base}/pkg.exe`, dest, { threads: 8 });
+      ok(r.ok === true, "乱序场景下载成功", r);
+      const got = readFileSync(dest);
+      ok(got.equals(body), "乱序应答下内容仍逐字节一致（分段按偏移落位，不是共享指针追加）");
+      /* 自证：抽查每 1 MB 边界的序号 */
+      let spotOk = true;
+      for (let off = 0; off + 4 <= body.length; off += 1024 * 1024) {
+        if (got.readUInt32BE(off) !== off) { spotOk = false; break; }
+      }
+      ok(spotOk, "各段起点处的序号与偏移一致");
+    }, (i) => (6 - i) * 40); // 第 0 段最慢、最后一段最快 → 强乱序
+
+    // ③.6 重定向：必须跟随后再分段（GitHub Releases 会 302 到 objects.githubusercontent）
+    await withServer(true, async (base) => {
+      const dest = join(tmpDir, "redirect.bin");
+      const r = await downloadFile(`${base}/redirect/pkg.exe`, dest, { threads: 8 });
+      ok(r.ok === true, "302 重定向后仍能下载成功", r);
+      ok(r.mode === "multipart", "重定向后仍走多线程", r.mode);
+      const got = readFileSync(dest);
+      ok(got.equals(body), "重定向后内容一致");
+    }, undefined, true);
+
+    // ④ 非 http 协议直接拒绝，交回调用方
+    const bad = await downloadFile("file:///C:/nope.exe", join(tmpDir, "x.bin"), {});
+    ok(bad.ok === false && /不是 http/.test(bad.error), "file:// 明确拒绝", bad);
+
+    // ⑤ 已取消的 signal 立即退出
+    const ac = new AbortController();
+    ac.abort();
+    await withServer(true, async (base) => {
+      const r = await downloadFile(`${base}/pkg.exe`, join(tmpDir, "abort.bin"), { signal: ac.signal });
+      ok(r.ok === false && /已取消/.test(r.error), "取消信号立即生效", r);
+    });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+group("1.5.0：架构向下兼容（x64 / ARM64 能跑 32 位包）");
+{
+  ok(archIsRunnable("x64", "x64") === true, "x64 包给 x64 机器");
+  ok(archIsRunnable("x86", "x64") === true, "32 位包给 x64 机器（Windows 向下兼容）");
+  ok(archIsRunnable("x64", "x86") === false, "64 位包装不进 32 位机器");
+  ok(archIsRunnable("arm64", "x64") === false, "ARM64 包装不进 x64 机器");
+  ok(archIsRunnable("arm64", "arm64") === true, "ARM64 包给 ARM64 机器");
+  ok(archIsRunnable("x86", "arm64") === true, "32 位包给 ARM64 机器（模拟）");
+  ok(archIsRunnable("", "x64") === true, "未标注架构一律放行");
+
+  /* 现场回归：抖音 / 企业微信的清单里只有 x86，x64 机器上曾经被整条判死 */
+  ok(archMismatchFor("ByteDance.Douyin", { arch: "x64" }) === false, "抖音（x86 包）不再被 x64 机器排除");
+  ok(archMismatchFor("Tencent.WeCom", { arch: "x64" }) === false, "企业微信（x86 包）不再被 x64 机器排除");
+  ok(archMismatchFor("Microsoft.VCRedist.2015+.arm64", { arch: "x64" }) === true, "x64 机上的 ARM64 变体仍然排除（跑不了）");
+
+  ok(chooseCompatibleArch(["x64", "x86"], "x64") === "x64", "有原生架构时优先生态位");
+  ok(chooseCompatibleArch(["x86"], "x64") === "x86", "只有 x86 时降级用它（不再报 0x8A150010）");
+  ok(chooseCompatibleArch(["x86"], "arm64") === "x86", "ARM64 机器上只有 x86 时用它");
+  ok(chooseCompatibleArch([], "x64") === null, "清单未标架构时不带 --architecture");
+  ok(chooseCompatibleArch(["x64"], "x86") === "x86", "清单只有 x64 而本机是 x86 时保持严格匹配（让它如实报错）");
+}
+
+group("1.5.0：清单多架构块与挑选");
+{
+  const yaml = [
+    "PackageIdentifier: Demo.App",
+    "InstallerType: inno",
+    "Installers:",
+    "- Architecture: x64",
+    "  InstallerUrl: https://demo.example/app-x64.exe",
+    "  InstallerSha256: " + "a".repeat(64),
+    "  Scope: user",
+    "- Architecture: x86",
+    "  InstallerUrl: https://demo.example/app-x86.exe",
+    "  InstallerSha256: " + "b".repeat(64),
+    "  Scope: machine",
+    "",
+  ].join("\n");
+  const info = parseInstallerManifest(yaml);
+  ok(Array.isArray(info.installers) && info.installers.length === 2, "解析出两个 installer 块", info.installers && info.installers.length);
+  ok(info.installers[0].arch === "x64" && info.installers[0].url.endsWith("app-x64.exe"), "第一块架构与 URL 配对正确");
+  ok(info.installers[1].arch === "x86" && info.installers[1].sha256 === "b".repeat(64), "第二块哈希配对正确");
+  ok(info.installers[1].scope === "machine", "块内 scope 被记录");
+
+  ok(manifestArches(info).sort().join(",") === "x64,x86", "架构列表正确");
+
+  const forX64 = pickInstallerBlock(info, "x64");
+  ok(forX64 && forX64.url.endsWith("app-x64.exe"), "x64 机器挑原生块");
+  const onlyX86 = parseInstallerManifest([
+    "Installers:",
+    "- Architecture: x86",
+    "  InstallerUrl: https://demo.example/only-x86.exe",
+    "  InstallerSha256: " + "c".repeat(64),
+  ].join("\n"));
+  const fallback = pickInstallerBlock(onlyX86, "x64");
+  ok(fallback && fallback.url.endsWith("only-x86.exe"), "只有 x86 块时 x64 机器也能挑到（可运行降级）");
+  ok(pickInstallerBlock(parseInstallerManifest("Installers: []"), "x64") === null, "没有可用块时返回 null");
+  ok(pickInstallerBlock(null, "x64") === null, "空清单返回 null");
+}
+
+group("1.5.0：winget show 解析（探测 URL + 哈希）");
+{
+  const zh = [
+    "已找到 抖音 [ByteDance.Douyin]",
+    "版本: 8.8.1",
+    "安装：",
+    "  安装程序类型： nullsoft",
+    "  安装程序 URL： https://lf-douyin.example/douyin-v8.8.1-win32-ia32-default.exe",
+    "  安装程序 SHA256： 4be9d1ce5e3b7dfe5e4396528ff8159fe1d0f783636b54648e8d2c9091f3cabb",
+  ].join("\n");
+  const p1 = parseWingetShow(zh);
+  ok(p1.url === "https://lf-douyin.example/douyin-v8.8.1-win32-ia32-default.exe", "中文标签解析 URL", p1.url);
+  ok(p1.sha256 === "4be9d1ce5e3b7dfe5e4396528ff8159fe1d0f783636b54648e8d2c9091f3cabb", "中文标签解析 SHA256");
+  ok(p1.installerType === "nullsoft", "解析安装器类型", p1.installerType);
+
+  const en = [
+    "Found App [Demo.App]",
+    "Installer Type: inno",
+    "Installer Url: https://demo.example/a.exe",
+    "Installer SHA256: " + "D".repeat(64),
+  ].join("\n");
+  const p2 = parseWingetShow(en);
+  ok(p2.installerType === "inno", "英文标签解析类型");
+  ok(p2.sha256 === "d".repeat(64), "英文哈希归一为小写");
+
+  const noArch = "已找到 抖音 [ByteDance.Douyin]\n安装：\n  找不到适用的安装程序;有关详细信息，请参阅日志。";
+  const p3 = parseWingetShow(noArch);
+  ok(p3.archNotFound === true && p3.url === "", "「找不到适用的安装程序」被识别为架构不可用（exit 0 也要认）");
+  ok(parseWingetShow("").url === "", "空输出不崩");
+}
+
+group("1.5.0：安装器噪声过滤（QQ / GitHub CLI 报错文案）");
+{
+  /* QQ 的 Hummer 安装器现场：一堆文件名与 INFO 行打到 stdout，旧实现把首行当错误 */
+  const qqOut = [
+    "licensenew_QQ_2052.rtfarkHTTPClient.dllHummerSetup.dll[28564:4116:1204/224158:17062671:INFO:hummer_setup.cpp(44)] Install version : 9.9.38.55173",
+  ].join("\n");
+  ok(isInstallerNoise("licensenew_QQ_2052.rtf") === true, ".rtf 文件名算噪声");
+  ok(isInstallerNoise("arkHTTPClient.dll") === true, ".dll 文件名算噪声");
+  ok(isInstallerNoise("[28564:4116:1204/224158:17062671:INFO:hummer_setup.cpp(44)] Install version : 9.9.38.55173") === true, "带 pid 前缀的 INFO 行算噪声");
+  ok(pickInstallerFailureLine(qqOut) === "", "QQ 那段输出里挑不出失败行");
+  ok(!explainInstallerExitCode(1, qqOut).includes("licensenew"), "错误文案不再包含安装器噪声", explainInstallerExitCode(1, qqOut));
+  ok(explainInstallerExitCode(1, qqOut).includes("安装程序返回 1"), "退回退出码解释");
+
+  ok(pickInstallerFailureLine("Extracting files\nError: 磁盘空间不足") === "Error: 磁盘空间不足", "真实失败行被挑出来");
+  ok(pickInstallerFailureLine("Installing...\ninstall failed with code 5") === "install failed with code 5", "英文失败行被挑出来");
+  ok(pickInstallerFailureLine("") === "", "空输出无失败行");
+
+  /* GitHub CLI 的 MSI：包装层退出码与 MSI 日志矛盾时以日志为准（源码断言） */
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/engine.js"), "utf8");
+  ok(/Installation completed successfully|MainEngineThread is returning 0/.test(src), "runInstaller 会读 MSI 日志判定成功");
+  ok(/codeUnknown/.test(src), "退出码未知不再被伪造成失败");
+  const el = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/elevate.js"), "utf8");
+  ok(!/if \(\$null -eq \$code\) \{ \$code = 1 \}/.test(el), "提权副本不再把未知退出码伪造成 1");
+  ok(/UNKNOWN/.test(el), "提权副本用 UNKNOWN 表示读不到退出码");
+}
+
+group("1.5.0：线程数归一与设置项");
+{
+  ok(clampThreads(16) === 16, "16 原样保留");
+  ok(clampThreads(0) === DEFAULT_THREADS, "0 回落默认");
+  ok(clampThreads(-5) === DEFAULT_THREADS, "负数回落默认");
+  ok(clampThreads("8") === 8, "字符串数字可用");
+  ok(clampThreads("abc") === DEFAULT_THREADS, "非数字回落默认");
+  ok(clampThreads(9999) === 64, "上限 64", clampThreads(9999));
+  ok(clampThreads(undefined) === DEFAULT_THREADS, "undefined 回落默认");
+
+  const s = defaultSettings();
+  ok(s.downloadThreads === 16, "默认设置里线程数为 16", s.downloadThreads);
+  ok(s.useMultiThreadDownload === true, "默认开启多线程下载");
+  ok(s.matchSystemArch === true, "按本机架构仍然默认开启");
+}
+
+group("1.5.0：下载阶段推进进度（源码断言）");
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/engine.js"), "utf8");
+  ok(/phase: "download"/.test(src), "下载阶段上报 phase=download");
+  ok(/phase: "install"/.test(src), "安装阶段上报 phase=install");
+  ok(/onProgress\(\{ running: true, total: queue.length, done: dlDone/.test(src), "下载阶段用 dlDone 推进 done");
+}
+
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);
 process.exit(failures === 0 ? 0 : 1);
