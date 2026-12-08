@@ -1,5 +1,94 @@
 # 更新日志
 
+## [1.5.2] — 2026-12-08
+
+### 新增：pkg 型 cask 直装（带官方 sha256 校验）
+
+**问题**：`brew install --cask` 对 pkg 型 cask（awesun、uuremote）会调
+`/usr/bin/sudo /usr/sbin/installer -pkg`，后台进程没有终端、sudo 读不到密码，
+所以这类应用只能显示「需手动」。
+
+**做法**：插件自己执行同一条 `installer` 命令，但走完整的校验链：
+
+1. 从 cask 目录读 `url` 与**官方 `sha256`**；
+2. 下载（pkg 可能直接在 URL 里，也可能藏在 `.dmg` 内 —— 后者先 `hdiutil` 挂载再取出）；
+3. **校验 sha256**，不一致就拒绝安装；
+4. 备份现有 `.app`（`cp --recursive`；`copyFile` 对 `.app` 目录会报 `ENOTSUP`）；
+5. `sudo -n installer -pkg <pkg> -target /`（参数与 Homebrew `cask/artifact/pkg.rb` 一致）；
+6. 执行 cask 的 `postflight_steps`（pkg 的 postinstall 会自己拉起应用，装完关掉它）；
+7. 读磁盘版本复核；失败时还原备份，`finally` 卸载 dmg 并清理临时目录。
+
+**可执行性仍取决于免密 sudo**：扫描期用 `sudo -n installer -help` 探测（与执行同一
+命令形态、无副作用）。没配免密时该行仍标「需手动」—— 不重演「勾得动、点下去必然失败」。
+
+**实测**：下载 uuyc pkg 8.1s、awesun dmg 15.3s，sha256 均与 brew 官方值**逐位一致**；
+awesun 的 dmg 内成功定位 `AweSun.pkg`。修掉两个 bug：挂载点解析原按「最后一个以 /
+开头的字段」取，多分区 dmg 会取错（改为按制表符切列取第 3 列，并排除 `/dev/` 设备
+节点）；卸载原用已废弃的 `hdiutil detach -force`（改用 `diskutil eject force`）。
+
+**新增 61 条单测**（artifacts 解析 / sha256 / 下载 / 挂载点解析 / findPkgIn / 备份 /
+installer 提权语义 / `buildMacosItems` 接入），`unit.mjs` 711/711 全过。
+
+### 调研结论：不做「官网直下安装包」
+
+用户要求为 16 个无 cask 应用做官网直装。用浏览器自动化拿到真实下载地址后实测：
+
+| 应用 | 实测结果 |
+|---|---|
+| ToDesk | 官方包能下载能挂载，但 dmg 内是 `ToDesk_Installer.app`（`com.todesk.downloader`）—— **GUI 下载器**，`--help` 无输出、无 `silent`/`quiet` 参数，必须用户交互 |
+| ToDesk（curl 直接抓） | 返回**混淆的 JS 反爬脚本**（含 `EO_Bot_Ssid`），不是安装包 |
+| DeepSeek | `~/Applications/Edge Apps.localized/DeepSeek.app` —— **Edge 里的 PWA**，没有安装包概念 |
+| i4Tools / Quark / DevEco | 猜测 URL 全部 404 / 403 / 连接失败；官网 JS 动态渲染 |
+
+官网直装**没有通用解法**：封装方式各异（GUI 下载器 / 私有安装器 / PWA / 动态签名 URL），
+且普遍**没有可核对的校验和** —— 无法保证下载到的是未被篡改的包。可靠路径是纳入
+Homebrew（社区 cask 或自己提 PR），之后走插件现有通道并享受 sha256 校验。
+
+### 新增：App Store 应用用 mas 比较并更新（不再一律「系统负责」）
+
+**问题**：macOS 侧把 App Store 应用一律标成「系统负责」，理由是「由 App Store 自己
+负责升级」。但 **App Store 的自动更新默认是关的**（系统设置 → App Store → 自动更新），
+这些应用会长期停在旧版本，而插件一句「不负责比较」了事 —— 用户既看不到有新版，
+也没有任何一键途径。
+
+**做法**：接入 [`mas`](https://github.com/mas-cli/mas)（Mac App Store CLI）。
+
+- 扫描期并发跑 `mas list --json` 与 `mas outdated --json`（**都不需要 root**，
+  实测 0.5s），App Store 应用从此有真实状态：
+  - mas 确认无新版 → `store-current`，界面显示**确定的**「已是最新」；
+  - mas 报有新版 → 显示可升到的版本（`latestVia: "mas"`）。
+- 执行期对这类应用走 `sudo -n mas upgrade <adamID>`（不是 brew）。
+- 新增设置项 **「App Store 自动更新（mas）」**（macOS 专属，默认开启），关闭后
+  退回旧行为。
+
+**关键边界（不重演「勾得动、点下去必然失败」）**：`mas upgrade` 需要 root（mas 7.0
+help 原文 `Requires root privileges to update apps`，内部调 `/usr/bin/sudo`），
+而后台进程没有终端、sudo 读不到密码。因此**扫描期就探测免密 sudo 是否就绪**
+（`sudo -n mas upgrade --help`：与执行同一命令形态、但 `--help` 无副作用）：
+
+| 免密 sudo | 该行状态 |
+|---|---|
+| 已就绪 | 「有新版本」，可勾选一键更新 |
+| 未配置 | 「需手动」，悬停给可复制的 `sudo mas upgrade <adamID>` |
+
+探测/执行都用 `sudo -n`（non-interactive）：需要密码时**立刻失败**而不是挂起等输入，
+所以不会出现「点了没反应」；也**不使用 `sudo -S` 喂密码** —— 插件不处理明文管理员密码。
+
+**实测（本机 macOS 27.2.1 / mas 7.0.0）**：8 个 App Store 应用全部获得真实状态，
+其中「鸿蒙星河互联」1.0.8 → 2.0.1 正确显示为有新版；未配免密时如实标为「需手动」。
+`mas list` 的 `bundleID` 与插件枚举的 `CFBundleIdentifier` 实测 8/8 全对上。
+
+**兼容性**：mas 不存在、命令失败、或 mas 不认识某个应用时，**逐字保持旧行为**
+（`reason="store-managed"`，不比较版本、不谎报「已是最新」），不中断扫描。
+
+**新增 48 条单测**（解析 / 判定 / 命令语义 / `buildMacosItems` 接入 / 设置项平台归属），
+`unit.mjs` 650/650 全过；`render.mjs` 的 macOS 开关数断言随之更新为 7。
+
+**文档**：README 新增「1.5.2 起：App Store 应用用 mas 比较并更新」一节，含免密 sudo
+的配置命令（写稳定的 `/opt/homebrew/bin/mas` 符号链接路径而非 Cellar 真实路径，
+否则 Homebrew 升级 mas 后规则失效）及其安全代价说明。
+
+
 ## [1.5.1] — 2026-12-04
 
 ### 进度条：下载与安装都进同一条，不再是「0/2 卡在 50% 不动」

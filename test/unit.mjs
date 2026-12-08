@@ -6,6 +6,7 @@
  */
 
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import http from "node:http";
@@ -84,6 +85,29 @@ import {
   ENGINE_NONE,
 } from "../lib/platform.js";
 import { normalizeName } from "../lib/registry.js";
+import {
+  pkgNameFromArtifacts,
+  postflightTerminateNames,
+  sha256OfFile,
+  downloadTo,
+  mountDmg,
+  detachDmg,
+  findPkgIn,
+  probePasswordlessInstaller,
+  runInstallerPkg,
+  humanizeInstallerError,
+  backupApps,
+} from "../lib/pkg-install.js";
+import {
+  parseMasNdjson,
+  parseMasList,
+  parseMasOutdated,
+  masHasUpdate,
+  findMas,
+  checkMasUpdates,
+  runMasUpgrade,
+  humanizeMasError,
+} from "../lib/mas.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 let failures = 0;
@@ -1942,7 +1966,6 @@ group("1.4.3：winget 兜底成功文案识别");
   ok(!/已成功安装/.test(classifyWingetError("已成功安装")), "classifyWingetError 不再把成功行当错误原因");
 }
 
-
 /* ================================================================== *
  * 1.5.0：多线程下载 / 架构向下兼容 / 安装器噪声过滤
  * ================================================================== */
@@ -2360,5 +2383,296 @@ group("1.5.1：进度模型（下载与安装合成一条总进度）");
   ok(defaultState().update.bytesLoaded === 0 && defaultState().update.bytesTotal === 0, "state 默认带字节字段");
 }
 
+/* ---------------- 1.5.2：mas（Mac App Store CLI） ---------------- */
+group("1.5.2 mas：解析与判定");
+/* 真实 mas 7.0.0 的 --json 输出是 NDJSON（每行一个对象），不是数组 ——
+   下面的 fixture 取自本机实际输出（字段名 version / newVersion / adamID / bundleID）。 */
+const MAS_LIST_NDJSON = [
+  '{"adamID":6753906811,"bundleID":"com.HarmonyOSInterconnection.app","displayName":"鸿蒙星河互联","version":"1.0.8"}',
+  '{"adamID":497799835,"bundleID":"com.apple.dt.Xcode","displayName":"Xcode","version":"27.2"}',
+].join("\n");
+const MAS_OUTDATED_NDJSON = [
+  '{"adamID":6753906811,"bundleID":"com.HarmonyOSInterconnection.app","displayName":"鸿蒙星河互联","version":"1.0.8","newVersion":"2.0.1"}',
+].join("\n");
+
+ok(parseMasNdjson(MAS_LIST_NDJSON).length === 2, "NDJSON 按行解析出 2 条", parseMasNdjson(MAS_LIST_NDJSON).length);
+ok(parseMasNdjson("").length === 0, "空输出解析出 0 条");
+ok(parseMasNdjson('{"adamID":1}\n{坏行\n{"adamID":2}').length === 2, "坏行被跳过、其余照常解析（不整批丢弃）");
+ok(parseMasNdjson('[{"adamID":1}]').length === 0, "数组形态不被误当 NDJSON（行首必须是 {）");
+
+const masList = parseMasList(MAS_LIST_NDJSON);
+ok(masList.size === 2, "list 解析出 2 个应用", masList.size);
+ok(masList.get("com.apple.dt.Xcode").adamID === "497799835", "adamID 按 bundleID 索引");
+ok(masList.get("com.HarmonyOSInterconnection.app").version === "1.0.8", "已装版本解析正确");
+ok(parseMasList('{"bundleID":"x"}').size === 0, "缺 adamID 的行被丢弃（执行侧无从下手）");
+
+const masOutdated = parseMasOutdated(MAS_OUTDATED_NDJSON);
+ok(masOutdated.size === 1, "outdated 解析出 1 条", masOutdated.size);
+ok(masOutdated.get("com.HarmonyOSInterconnection.app").newVersion === "2.0.1", "newVersion 解析正确");
+ok(parseMasOutdated('{"adamID":1,"bundleID":"x","version":"1.0"}').size === 0, "缺 newVersion 的行被丢弃");
+
+ok(masHasUpdate({ installed: "1.0.8", newVersion: "2.0.1" }) === true, "1.0.8 → 2.0.1 判为有新版");
+ok(masHasUpdate({ installed: "2.0.1", newVersion: "2.0.1" }) === false, "版本相同不算有新版");
+ok(masHasUpdate({ installed: "3.0.0", newVersion: "2.0.1" }) === false, "本机更新时不算有新版");
+ok(masHasUpdate({ installed: "1.0.8", masVersion: "1.0.8" }) === false, "outdated 没报它 → 不谎报有更新");
+ok(masHasUpdate({ installed: "", newVersion: "2.0.1" }) === false, "读不到已装版本时不谎报有更新");
+ok(masHasUpdate({ installed: "1.0.8", masVersion: "1.2.0" }) === true, "无 newVersion 时退回 mas list 的版本比较");
+
+group("1.5.2 mas：命令执行与错误语义");
+// 注入假的 run，验证参数形态与「需密码」识别，不真的碰 sudo
+const masCalls = [];
+const fakeRun = (res) => async (exe, args) => { masCalls.push([exe, ...args]); return res; };
+
+const upNoPwd = await runMasUpgrade({ masPath: "/opt/homebrew/bin/mas", adamID: "6753906811", deps: { runImpl: fakeRun({ ok: false, code: 1, stdout: "", stderr: "sudo: a password is required", timedOut: false }) } });
+ok(masCalls[0][0] === "/usr/bin/sudo" && masCalls[0][1] === "-n", "用 sudo -n 显式提权（fail-fast，不挂起等密码）", masCalls[0]);
+ok(masCalls[0].includes("upgrade") && masCalls[0].includes("6753906811"), "命令形态是 sudo -n mas upgrade <adamID>", masCalls[0]);
+ok(upNoPwd.ok === false && upNoPwd.needsPassword === true, "需要密码被识别（不当作普通失败）");
+ok(/sudo mas upgrade 6753906811/.test(humanizeMasError(upNoPwd, "6753906811")), "需密码时给出可复制的终端命令", humanizeMasError(upNoPwd, "6753906811"));
+ok(/免密 sudo/.test(humanizeMasError(upNoPwd, "6753906811")), "需密码时指向免密 sudo 配置");
+
+const upOk = await runMasUpgrade({ masPath: "/opt/homebrew/bin/mas", adamID: "1", deps: { runImpl: fakeRun({ ok: true, code: 0, stdout: "", stderr: "", timedOut: false }) } });
+ok(upOk.ok === true && upOk.needsPassword === false, "退出码 0 判成功");
+
+const upTerm = await runMasUpgrade({ masPath: "/opt/homebrew/bin/mas", adamID: "1", deps: { runImpl: fakeRun({ ok: false, code: 1, stdout: "", stderr: "sudo: a terminal is required to read the password", timedOut: false }) } });
+ok(upTerm.needsPassword === true, "「需要终端读密码」同样识别为需密码");
+
+const upTimeout = await runMasUpgrade({ masPath: "/opt/homebrew/bin/mas", adamID: "1", deps: { runImpl: fakeRun({ ok: false, code: null, stdout: "", stderr: "", timedOut: true }) } });
+ok(upTimeout.ok === false && /超时/.test(humanizeMasError(upTimeout, "1")), "超时给出超时文案");
+
+const upMissing = await runMasUpgrade({ masPath: "", adamID: "1" });
+ok(upMissing.ok === false, "缺 mas 路径时不执行、直接失败");
+const upNoId = await runMasUpgrade({ masPath: "/opt/homebrew/bin/mas", adamID: "" });
+ok(upNoId.ok === false, "缺 adamID 时不执行、直接失败");
+
+/* checkMasUpdates：任何一条命令失败都不抛错、不中断扫描 */
+const bothFail = await checkMasUpdates({ masPath: "/opt/homebrew/bin/mas", deps: { runImpl: async () => ({ ok: false, code: 1, stdout: "", stderr: "boom", timedOut: false }) } });
+ok(bothFail.available === true && bothFail.installed.size === 0 && bothFail.outdated.size === 0, "两条命令都失败：仍返回结构、不抛错");
+ok(/均失败/.test(bothFail.error), "两条命令都失败时如实给出原因", bothFail.error);
+const noMas = await checkMasUpdates({ masPath: "" });
+ok(noMas.available === false && /未找到 mas/.test(noMas.error), "没有 mas 时如实标记不可用");
+
+group("1.5.2 mas：接入 buildMacosItems 的判定");
+const storeApps = [
+  { path: "/Applications/鸿蒙星河互联.app", bundleName: "鸿蒙星河互联.app", name: "鸿蒙星河互联", version: "1.0.8", bundleId: "com.HarmonyOSInterconnection.app", appStore: true, system: false },
+  { path: "/Applications/Xcode.app", bundleName: "Xcode.app", name: "Xcode", version: "27.2", bundleId: "com.apple.dt.Xcode", appStore: true, system: false },
+  { path: "/Applications/Unknown.app", bundleName: "Unknown.app", name: "Unknown", version: "1.0", bundleId: "com.example.unknown", appStore: true, system: false },
+];
+const emptyCatalog = { byApp: new Map(), byToken: new Map() };
+const masFacts = { available: true, version: "7.0.0", installed: masList, outdated: masOutdated, error: "" };
+
+// mas 缺席：逐字保持旧行为（基线兼容性）
+const noMasBuilt = buildMacosItems({ apps: storeApps, brews: new Map(), outdated: new Map(), catalog: emptyCatalog, official: new Map(), settings: {} });
+ok(noMasBuilt.items.every((i) => i.reason === "store-managed"), "mas 缺席时 App Store 应用仍是 store-managed（基线不破）");
+ok(noMasBuilt.items.every((i) => !i.hasUpdate && !i.masAdamId), "mas 缺席时不产生可更新行、不带 adamID");
+
+// mas 在、但未配免密：有新版也只能展示
+const noPwdBuilt = buildMacosItems({ apps: storeApps, brews: new Map(), outdated: new Map(), catalog: emptyCatalog, official: new Map(), mas: { ...masFacts, passwordless: false }, settings: {} });
+const noPwdItem = noPwdBuilt.items.find((i) => i.name === "鸿蒙星河互联");
+ok(noPwdItem.reason === "store-needs-sudo" && !noPwdItem.hasUpdate, "未配免密：有新版但不可一键（不重演勾得动必然失败）");
+ok(noPwdItem.latestVersion === "2.0.1" && noPwdItem.latestNewer === true && noPwdItem.latestVia === "mas", "未配免密时仍如实展示新版与来源", noPwdItem.latestVersion);
+ok(noPwdItem.masAdamId === "6753906811", "带出 adamID 供界面给终端命令");
+const xcodeNoPwd = noPwdBuilt.items.find((i) => i.name === "Xcode");
+ok(xcodeNoPwd.reason === "store-current" && !xcodeNoPwd.hasUpdate, "mas 确认无新版 → store-current（确定的已是最新）");
+const unknownNoPwd = noPwdBuilt.items.find((i) => i.name === "Unknown");
+ok(unknownNoPwd.reason === "store-managed", "mas 不认识的应用退回 store-managed（不谎报）");
+
+// mas 在、免密就绪：可一键
+const pwdBuilt = buildMacosItems({ apps: storeApps, brews: new Map(), outdated: new Map(), catalog: emptyCatalog, official: new Map(), mas: { ...masFacts, passwordless: true }, settings: {} });
+const pwdItem = pwdBuilt.items.find((i) => i.name === "鸿蒙星河互联");
+ok(pwdItem.hasUpdate === true && pwdItem.updateSupported === true && pwdItem.reason === null, "免密就绪：有新版可一键");
+ok(pwdItem.available === "2.0.1", "available 是点一下能升到的版本", pwdItem.available);
+const xcodePwd = pwdBuilt.items.find((i) => i.name === "Xcode");
+ok(!xcodePwd.hasUpdate && xcodePwd.reason === "store-current", "免密就绪也不给无新版的应用造出更新");
+
+// includeStoreApps=false 时 mas 行不该出现
+const hideStore = buildMacosItems({ apps: storeApps, brews: new Map(), outdated: new Map(), catalog: emptyCatalog, official: new Map(), mas: { ...masFacts, passwordless: true }, settings: { includeStoreApps: false } });
+ok(hideStore.items.length === 0, "关闭「包含 App Store 应用」后不再列出", hideStore.items.length);
+
+group("1.5.2：useMas 设置项的平台归属");
+ok(settingAppliesTo("useMas", "macos") === true, "useMas 在 macOS 生效");
+ok(settingAppliesTo("useMas", "windows") === false, "useMas 在 Windows 不落盘");
+ok(defaultSettings().useMas === true, "useMas 默认开启");
+
+/* ---------------- 1.5.0：pkg 型 cask 直装 ---------------- */
+group("1.5.2 pkg 直装：artifacts 解析");
+const AWESUN_ARTS = [
+  { uninstall: [{ launchctl: ["com.oray.awesun.agent"], quit: "com.oray.sunlogin.macclient" }] },
+  { pkg: ["AweSun.pkg"] },
+  { postflight_steps: [{ steps: [{ name: "/Applications/AweSun.app", match: "full", must_succeed: true, type: "terminate_process" }] }] },
+  { zap: [{ trash: ["~/Library/Preferences/x.plist"] }] },
+];
+const UUREMOTE_ARTS = [
+  { pkg: "uuyc_4.50.0_nochannel.pkg" },
+  { postflight_steps: [{ steps: [{ name: "UURemote", attempts: 3, type: "terminate_process" }] }] },
+];
+ok(pkgNameFromArtifacts(AWESUN_ARTS) === "AweSun.pkg", "数组写法的 pkg 名解析正确");
+ok(pkgNameFromArtifacts(UUREMOTE_ARTS) === "uuyc_4.50.0_nochannel.pkg", "字符串写法的 pkg 名解析正确");
+ok(pkgNameFromArtifacts([{ app: ["X.app"] }]) === "", "没有 pkg artifact 时返回空串");
+ok(pkgNameFromArtifacts([]) === "", "空 artifacts 返回空串");
+ok(pkgNameFromArtifacts(null) === "", "null 不抛错");
+ok(pkgNameFromArtifacts([{ pkg: [] }]) === "", "空数组的 pkg 视为没有");
+
+ok(JSON.stringify(postflightTerminateNames(AWESUN_ARTS)) === '["/Applications/AweSun.app"]', "awesun 的 postflight 进程名解析正确");
+ok(JSON.stringify(postflightTerminateNames(UUREMOTE_ARTS)) === '["UURemote"]', "uuremote 的 postflight 进程名解析正确");
+ok(postflightTerminateNames([{ pkg: ["a.pkg"] }]).length === 0, "没有 postflight_steps 时返回空数组");
+/* 只有 terminate_process 类型才算 —— 别的 step 类型不该被当成进程名 */
+ok(postflightTerminateNames([{ postflight_steps: [{ steps: [{ name: "X", type: "move" }] }] }]).length === 0, "非 terminate_process 的 step 被忽略");
+ok(postflightTerminateNames([{ postflight_steps: [{ steps: [{ name: "A", type: "terminate_process" }, { name: "A", type: "terminate_process" }] }] }]).length === 1, "重复进程名去重");
+
+group("1.5.2 pkg 直装：sha256 校验与下载");
+// sha256：与系统 shasum 对照
+const tmpFile = join(mkdtempSync(join(tmpdir(), "pkg-sha-")), "sample.bin");
+writeFileSync(tmpFile, "dsh-app-updater pkg 直装校验样本");
+const gotSha = await sha256OfFile(tmpFile);
+ok(gotSha === createHash("sha256").update("dsh-app-updater pkg 直装校验样本").digest("hex"), "sha256 与 Node 内置计算一致", gotSha);
+ok((await sha256OfFile(join(tmpdir(), "不存在的文件-xyz"))) === "", "读不到文件时返回空串（不抛错）");
+
+// downloadTo：注入假 run，验证 curl 参数与失败语义
+const dlCalls = [];
+const fakeDl = (res) => async (exe, args) => { dlCalls.push([exe, ...args]); return res; };
+const dlOk = await downloadTo("https://example.com/a.pkg", tmpFile, { runImpl: fakeDl({ ok: true, code: 0, stdout: "", stderr: "", timedOut: false }) });
+ok(dlOk.ok === true, "下载成功时返回 ok", dlOk);
+ok(dlCalls[0][0] === "/usr/bin/curl" && dlCalls[0].includes("-fsSL") && dlCalls[0].includes("-o"), "用 curl 绝对路径 + -fsSL -o，不经 shell", dlCalls[0]);
+ok(dlCalls[0].includes("https://example.com/a.pkg"), "URL 原样传给 curl");
+const dlFail = await downloadTo("https://example.com/a.pkg", tmpFile, { runImpl: fakeDl({ ok: false, code: 22, stdout: "", stderr: "curl: (22) 404", timedOut: false }) });
+ok(dlFail.ok === false && /404/.test(dlFail.why), "下载失败时透出 curl 的错误行", dlFail.why);
+const dlTimeout = await downloadTo("https://example.com/a.pkg", tmpFile, { runImpl: fakeDl({ ok: false, code: null, stdout: "", stderr: "", timedOut: true }) });
+ok(dlTimeout.ok === false && /超时/.test(dlTimeout.why), "超时给出超时文案");
+const abortedCtl = new AbortController();
+abortedCtl.abort();
+const dlCancelled = await downloadTo("https://example.com/a.pkg", tmpFile, { signal: abortedCtl.signal, runImpl: fakeDl({ ok: true, code: 0, stdout: "", stderr: "", timedOut: false }) });
+ok(dlCancelled.ok === false && /取消/.test(dlCancelled.why), "已取消时不认成功", dlCancelled.why);
+
+group("1.5.2 pkg 直装：挂载点解析（hdiutil 真实输出格式）");
+/* 实测 od -c：每行是「设备 \t 分区类型 \t 挂载点」三段，段内用空格补齐。
+   必须按制表符切列取最后一段，且要排除 /dev/ 设备节点。 */
+const HDIUTIL_REAL = [
+  "预计CRC32 $8F9EECAC",
+  "/dev/disk4          \tGUID_partition_scheme          \t",
+  "/dev/disk4s1        \tApple_HFS                      \t/private/var/folders/x/T/dmg.se8jSV",
+].join("\n");
+const mountCalls = [];
+const fakeMount = (stdout) => async (exe, args) => { mountCalls.push([exe, ...args]); return { ok: true, code: 0, stdout, stderr: "", timedOut: false }; };
+const m1 = await mountDmg("/tmp/a.dmg", { runImpl: fakeMount(HDIUTIL_REAL) });
+ok(m1.ok === true && m1.mountPoint === "/private/var/folders/x/T/dmg.se8jSV", "从真实输出解析出挂载点（第 3 列）", m1);
+ok(mountCalls[0][0] === "/usr/bin/hdiutil" && mountCalls[0].includes("-nobrowse") && mountCalls[0].includes("-readonly"), "挂载用 -nobrowse -readonly（不弹窗、不改包内内容）", mountCalls[0]);
+/* 多分区 dmg：只有带挂载点的那一行才算 */
+const MULTI = [
+  "/dev/disk5          \tGUID_partition_scheme          \t",
+  "/dev/disk5s1        \tApple_HFS                      \t/Volumes/A",
+  "/dev/disk5s2        \tApple_HFS                      \t/Volumes/B",
+].join("\n");
+const m2 = await mountDmg("/tmp/b.dmg", { runImpl: fakeMount(MULTI) });
+ok(m2.mountPoint === "/Volumes/B", "多分区时取最后一个真实挂载点", m2.mountPoint);
+/* 设备节点绝不能被当成挂载点 */
+const DEV_ONLY = "/dev/disk6          \tGUID_partition_scheme          \t";
+const m3 = await mountDmg("/tmp/c.dmg", { runImpl: fakeMount(DEV_ONLY) });
+ok(m3.ok === false && /解析不出挂载点/.test(m3.why), "只有设备节点时判为解析失败（不把 /dev/diskN 当挂载点）", m3);
+const m4 = await mountDmg("/tmp/d.dmg", { runImpl: fakeMount("") });
+ok(m4.ok === false, "空输出判为解析失败");
+const m5 = await mountDmg("/tmp/e.dmg", { runImpl: async () => ({ ok: false, code: 1, stdout: "", stderr: "hdiutil: attach failed", timedOut: false }) });
+ok(m5.ok === false && /attach failed/.test(m5.why), "挂载失败时透出原因", m5.why);
+
+const detachCalls = [];
+const d1 = await detachDmg("/Volumes/X", { runImpl: async (exe, args) => { detachCalls.push([exe, ...args]); return { ok: true, code: 0, stdout: "", stderr: "", timedOut: false }; } });
+ok(d1.ok === true && detachCalls[0][0] === "/usr/sbin/diskutil" && detachCalls[0][1] === "eject", "卸载用 diskutil eject（hdiutil detach -force 已废弃）", detachCalls[0]);
+
+group("1.5.2 pkg 直装：findPkgIn 与备份");
+const pkgRoot = mkdtempSync(join(tmpdir(), "pkg-find-"));
+mkdirSync(join(pkgRoot, "sub", "deep"), { recursive: true });
+writeFileSync(join(pkgRoot, "sub", "deep", "Target.pkg"), "x");
+ok((await findPkgIn(pkgRoot, "Target.pkg")) === join(pkgRoot, "sub", "deep", "Target.pkg"), "向下 3 层找到 pkg");
+ok((await findPkgIn(pkgRoot, "target.pkg")) === join(pkgRoot, "sub", "deep", "Target.pkg"), "文件名大小写不敏感");
+ok((await findPkgIn(pkgRoot, "Missing.pkg")) === "", "找不到返回空串");
+ok((await findPkgIn("", "X.pkg")) === "", "空目录参数返回空串");
+ok((await findPkgIn(pkgRoot, "")) === "", "空名字参数返回空串");
+ok((await findPkgIn(join(tmpdir(), "不存在的目录-xyz"), "X.pkg")) === "", "目录不存在返回空串（不抛错）");
+
+// backupApps：.app 是目录，copyFile 会报 ENOTSUP，必须用 cp recursive
+const bkDir = mkdtempSync(join(tmpdir(), "pkg-bk-"));
+const srcApp = join(bkDir, "Fake.app");
+mkdirSync(join(srcApp, "Contents", "MacOS"), { recursive: true });
+writeFileSync(join(srcApp, "Contents", "Info.plist"), "<plist/>");
+writeFileSync(join(srcApp, "Contents", "MacOS", "bin"), "#!/bin/sh\n");
+const bkOut = join(bkDir, "backup");
+mkdirSync(bkOut, { recursive: true });
+const backups = await backupApps([srcApp, join(bkDir, "不存在.app")], bkOut);
+ok(backups.length === 1 && backups[0].path === srcApp, "只备份存在的 .app（不存在的跳过）", backups.length);
+ok(existsSync(join(backups[0].backup, "Contents", "MacOS", "bin")), "递归备份了 .app 内部的子目录与文件");
+ok((await backupApps([], bkOut)).length === 0, "空列表返回空数组");
+ok((await backupApps(null, bkOut)).length === 0, "null 不抛错");
+
+group("1.5.2 pkg 直装：installer 提权与错误语义");
+const instCalls = [];
+const fakeInst = (res) => async (exe, args) => { instCalls.push([exe, ...args]); return res; };
+const ipOk = await runInstallerPkg("/tmp/x.pkg", { runImpl: fakeInst({ ok: true, code: 0, stdout: "", stderr: "", timedOut: false }) });
+ok(ipOk.ok === true && ipOk.needsPassword === false, "退出码 0 判成功");
+ok(instCalls[0][0] === "/usr/bin/sudo" && instCalls[0][1] === "-n", "用 sudo -n 显式提权（fail-fast，不挂起等密码）", instCalls[0]);
+ok(instCalls[0].includes("/usr/sbin/installer") && instCalls[0].includes("-pkg") && instCalls[0].includes("-target"), "参数与 Homebrew 的 pkg.rb 一致（-pkg <path> -target /）", instCalls[0]);
+ok(instCalls[0].indexOf("-target") < instCalls[0].length - 1 && instCalls[0][instCalls[0].length - 1] === "/", "-target 的值是 /", instCalls[0]);
+
+const ipPwd = await runInstallerPkg("/tmp/x.pkg", { runImpl: fakeInst({ ok: false, code: 1, stdout: "", stderr: "sudo: a password is required", timedOut: false }) });
+ok(ipPwd.ok === false && ipPwd.needsPassword === true, "需要密码被识别（不当作普通失败）");
+ok(/brew install --cask --force tok/.test(humanizeInstallerError(ipPwd, "tok")), "需密码时给出可复制的终端命令", humanizeInstallerError(ipPwd, "tok"));
+ok(/免密 sudo/.test(humanizeInstallerError(ipPwd, "tok")), "需密码时指向免密 sudo 配置");
+const ipTerm = await runInstallerPkg("/tmp/x.pkg", { runImpl: fakeInst({ ok: false, code: 1, stdout: "", stderr: "sudo: a terminal is required to read the password", timedOut: false }) });
+ok(ipTerm.needsPassword === true, "「需要终端读密码」同样识别为需密码");
+const ipNotAllowed = await runInstallerPkg("/tmp/x.pkg", { runImpl: fakeInst({ ok: false, code: 1, stdout: "", stderr: "user is not allowed to run sudo on host", timedOut: false }) });
+ok(ipNotAllowed.needsPassword === true, "「不在 sudoers 里」同样识别为需密码");
+const ipTimeout = await runInstallerPkg("/tmp/x.pkg", { runImpl: fakeInst({ ok: false, code: null, stdout: "", stderr: "", timedOut: true }) });
+ok(ipTimeout.ok === false && /超时/.test(humanizeInstallerError(ipTimeout, "tok")), "超时给出超时文案");
+const ipFail = await runInstallerPkg("/tmp/x.pkg", { runImpl: fakeInst({ ok: false, code: 1, stdout: "installer: Error", stderr: "", timedOut: false }) });
+ok(ipFail.needsPassword === false && /installer: Error/.test(humanizeInstallerError(ipFail, "tok")), "普通失败透出 installer 的错误行", humanizeInstallerError(ipFail, "tok"));
+
+// 探测：无免密时必须返回 false
+const probeNoPwd = await probePasswordlessInstaller({ runImpl: async () => ({ ok: false, code: 1, stdout: "", stderr: "sudo: a password is required", timedOut: false }) });
+ok(probeNoPwd === false, "需要密码时探测返回 false");
+const probeOk = await probePasswordlessInstaller({ runImpl: async () => ({ ok: true, code: 0, stdout: "Usage: installer", stderr: "", timedOut: false }) });
+ok(probeOk === true, "免密就绪时探测返回 true");
+const probeFake = await probePasswordlessInstaller({ runImpl: async () => ({ ok: true, code: 0, stdout: "", stderr: "sudo: a password is required", timedOut: false }) });
+ok(probeFake === false, "退出码 0 但输出含需密码 → 仍判 false（双重确认）", probeFake);
+const probeThrow = await probePasswordlessInstaller({ runImpl: async () => { throw new Error("boom"); } });
+ok(probeThrow === false, "探测异常返回 false（宁可标需手动）");
+
+group("1.5.2 pkg 直装：接入 buildMacosItems 的判定");
+const pkgCatalog = parseCaskCatalog([
+  { token: "awesun", version: "16.8.0.34767", name: ["AweSun"], artifacts: [{ pkg: ["AweSun.pkg"] }, { app: ["AweSun.app"] }] },
+  { token: "uuremote", version: "4.50.0", name: ["UURemote"], artifacts: [{ pkg: ["uuyc.pkg"] }, { app: ["UURemote.app"] }] },
+  { token: "iina", version: "1.5.2", name: ["IINA"], artifacts: [{ app: ["IINA.app"] }] },
+]);
+const pkgApps = [
+  { path: "/Applications/AweSun.app", bundleName: "AweSun.app", name: "AweSun", version: "16.6.0", bundleVersion: "32198", bundleId: "com.oray.sunlogin.macclient", appStore: false, system: false },
+  { path: "/Applications/UURemote.app", bundleName: "UURemote.app", name: "UURemote", version: "4.42.0", bundleId: "com.netease.uuremote", appStore: false, system: false },
+  { path: "/Applications/IINA.app", bundleName: "IINA.app", name: "IINA", version: "1.4.4", bundleId: "com.colliderli.iina", appStore: false, system: false },
+];
+const pkgBrews = new Map([["awesun", "16.6.0.32198"], ["uuremote", "4.42.0"]]);
+const pkgCatalogIdx = { byApp: pkgCatalog.byApp, byToken: pkgCatalog.byToken };
+
+// 未配免密：pkg 型仍只展示，不给按钮
+const pkgNoPwd = buildMacosItems({ apps: pkgApps, brews: pkgBrews, outdated: new Map(), catalog: pkgCatalogIdx, official: new Map(), pkgPasswordless: false, settings: {} });
+const awNoPwd = pkgNoPwd.items.find((i) => i.name === "AweSun");
+ok(awNoPwd.needsSudo === true && awNoPwd.hasUpdate === false, "未配免密：pkg 型不可一键（不重演勾得动必然失败）");
+ok(awNoPwd.latestNewer === true && awNoPwd.latestVersion === "16.8.0.34767", "未配免密时仍如实展示新版", awNoPwd.latestVersion);
+ok(!awNoPwd.pkgToken, "未配免密时不带 pkgToken");
+
+// 免密就绪：pkg 型可一键并带 token
+const pkgPwd = buildMacosItems({ apps: pkgApps, brews: pkgBrews, outdated: new Map(), catalog: pkgCatalogIdx, official: new Map(), pkgPasswordless: true, settings: {} });
+const awPwd = pkgPwd.items.find((i) => i.name === "AweSun");
+ok(awPwd.hasUpdate === true && awPwd.updateSupported === true, "免密就绪：pkg 型可一键");
+ok(awPwd.pkgToken === "awesun", "带出 pkgToken 供执行侧直装", awPwd.pkgToken);
+ok(awPwd.available === "16.8.0.34767", "available 是目标版本", awPwd.available);
+const uuPwd = pkgPwd.items.find((i) => i.name === "UURemote");
+ok(uuPwd.hasUpdate === true && uuPwd.pkgToken === "uuremote", "uuremote 同样可一键", uuPwd.pkgToken);
+/* 非 pkg 型不能被误标成 pkg 直装 */
+const iinaPwd = pkgPwd.items.find((i) => i.name === "IINA");
+ok(!iinaPwd.needsSudo && !iinaPwd.pkgToken, "非 pkg 型不带 pkgToken", iinaPwd.pkgToken);
+/* 未配免密时非 pkg 型不受影响 */
+const iinaNoPwd = pkgNoPwd.items.find((i) => i.name === "IINA");
+ok(iinaNoPwd.hasUpdate === true, "非 pkg 型的可更新性不受 pkg 免密探测影响");
+/* 缺省参数（老调用方）必须不破 */
+const pkgDefault = buildMacosItems({ apps: pkgApps, brews: pkgBrews, outdated: new Map(), catalog: pkgCatalogIdx, official: new Map(), settings: {} });
+ok(pkgDefault.items.find((i) => i.name === "AweSun").hasUpdate === false, "缺省 pkgPasswordless=false：pkg 型仍需手动（老调用方不破）");
+
+/* ---------------- 结果 ---------------- */
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);
 process.exit(failures === 0 ? 0 : 1);

@@ -85,6 +85,116 @@ dsh plugin --profile web add https://github.com/ccgo26/dsh-app-updater/releases/
 | 版本未知 | 应用当前版本读不出来（winget 显示 `Unknown`），仍然允许尝试更新。 |
 | 系统组件 | 系统组件/运行时，默认不建议由第三方驱动更新。 |
 
+### 1.5.0 起：App Store 应用用 mas 比较并更新
+
+macOS 侧此前把 App Store 应用一律标成「系统负责」，理由是「由 App Store 自己负责升级」。
+但 **App Store 的自动更新默认是关的**（系统设置 → App Store → 自动更新），这些应用会长期
+停在旧版本。现在改用 [`mas`](https://github.com/mas-cli/mas)（Mac App Store CLI）：
+
+```bash
+brew install mas
+```
+
+| 能力 | 是否需要 root | 说明 |
+|---|---|---|
+| `mas list --json` / `mas outdated --json` | **否** | 扫描期就能读到「有没有新版、可以升到哪一版」 |
+| `mas upgrade <adamID>` | **是** | mas 7.0 的 help 原文：`Requires root privileges to update apps` |
+
+所以**扫描**立刻生效：App Store 应用不再显示「系统负责」，而是真实的
+「已是最新」或「有新版本」。但**一键更新**需要先配置免密 sudo（见下），
+没配好时该行会显示「需手动」并给出可复制的终端命令 —— 插件不会给一个点下去
+必然失败的按钮。
+
+#### 免密 sudo（只放行 mas upgrade）
+
+后台进程没有终端，sudo 读不到密码会立刻失败（`sudo: a terminal is required to read
+the password`）。要让插件能后台更新，需要给 `mas upgrade` 开一条免密规则。
+**请自行在终端执行**（插件不会改动 `/etc/sudoers`）：
+
+```bash
+sudo visudo -f /etc/sudoers.d/dsh-app-updater
+```
+
+写入下面这行（把 `ccgo` 换成你的用户名）：
+
+```
+ccgo ALL=(root) NOPASSWD: /opt/homebrew/bin/mas upgrade *
+```
+
+保存后验证（**不应**提示输入密码）：
+
+```bash
+sudo -n /opt/homebrew/bin/mas upgrade --help
+```
+
+然后在插件里点「重新扫描」，App Store 应用的「需手动」就会变成「有新版本」。
+
+> **为什么写 `/opt/homebrew/bin/mas` 而不是 Cellar 里的真实路径**：
+> 它是指向 `../Cellar/mas/<版本>/bin/mas` 的符号链接，Homebrew 升级 mas 后
+> Cellar 里的版本目录会变、符号链接不变。写死 Cellar 路径会在下次升级后失效。
+>
+> **安全代价（请知情后再决定）**：这条规则意味着任何能以你身份执行代码的进程，
+> 都可以无密码地以 root 跑 `mas upgrade`（即从 App Store 下载并安装应用）。
+> 它**不能**用来执行任意命令、不能读任意文件。若不再需要，用
+> `sudo rm /etc/sudoers.d/dsh-app-updater` 撤销即可。
+
+同一堵墙也挡着 **pkg 型 cask**（如 awesun、uuremote）：它们的 cask 用 `.pkg` 安装器，
+Homebrew 装它要调 `sudo installer -pkg`，同样需要终端输密码，因此仍显示「需手动」。
+插件**不会**绕过这个限制，也不建议为 `installer` 开免密 —— 那等于给任意 pkg 安装开 root 口子。
+
+### 1.5.0 起：pkg 型 cask 可直装（带官方 sha256 校验）
+
+pkg 型 cask 不再只能「需手动」。插件现在可以自己完成安装，**与 Homebrew 走同一条
+`installer` 命令，但由插件自己执行**：
+
+1. 从 cask 目录读 `url` 与**官方 `sha256`**；
+2. 下载安装包（pkg 可能直接在 URL 里，也可能藏在 `.dmg` 内 —— 后者先挂载再取出）；
+3. **校验 sha256**，不一致就拒绝安装；
+4. 备份现有 `.app`（installer 失败时自动还原）；
+5. `sudo -n installer -pkg <pkg> -target /`（参数与 Homebrew 的 `cask/artifact/pkg.rb` 一致）；
+6. 执行 cask 的 `postflight_steps`（pkg 的 postinstall 会自己拉起应用，装完关掉它）；
+7. 读磁盘版本复核。
+
+> **为什么这比「官网直下」可靠**：cask 目录里的 `sha256` 是 Homebrew 社区维护的
+> **官方校验值**，下载后逐字节比对，不一致就拒绝安装。官网直下的包通常没有可核对的
+> 校验和 —— 这也是插件不做「官网直下」的原因（见下）。
+
+免密 sudo 规则（**请自行在终端执行**，插件不改动 `/etc/sudoers`）：
+
+```bash
+sudo visudo -f /etc/sudoers.d/dsh-app-updater
+```
+
+```
+ccgo ALL=(root) NOPASSWD: /opt/homebrew/bin/mas upgrade *, /usr/sbin/installer -pkg *, /usr/sbin/installer -help
+```
+
+> `-help` 那一条是给扫描期的**探测**用的（`sudo -n installer -help`：与执行同一命令
+> 形态、但无副作用，不会装任何东西）。两条都放行，探测与执行才一致。
+
+**安全代价（知情后再决定）**：`installer -pkg <任意路径> -target /` 可以安装任意 pkg
+（含系统级），但**不能**执行任意命令、不能读任意文件、不能提权到交互 shell。
+撤销：`sudo rm /etc/sudoers.d/dsh-app-updater`。
+
+### 为什么不做「官网直下安装包」
+
+实测（本机 16 个无 cask 应用）：
+
+| 情况 | 实测结果 |
+|---|---|
+| ToDesk | 官方包 `dl.todesk.com/official/ToDesk_Installer.dmg` 能下载能挂载，但 dmg 内是 **`ToDesk_Installer.app`（`com.todesk.downloader`）—— 一个 GUI 下载器**，`--help` 无输出、无 `silent`/`quiet` 参数，必须用户交互 |
+| ToDesk（curl 直接抓） | 返回的是**混淆的 JS 反爬脚本**（含 `EO_Bot_Ssid`），不是安装包 |
+| DeepSeek | `~/Applications/Edge Apps.localized/DeepSeek.app` —— 是 **Edge 浏览器装的 PWA**，没有安装包概念 |
+| i4Tools / Quark / DevEco | 猜测的 URL 全部 404 / 403 / 连接失败；官网是 JS 动态渲染 |
+
+结论：官网直装**没有通用解法** —— 每个厂商的封装方式不同（GUI 下载器 / 私有安装器 /
+PWA / 动态签名 URL），且普遍**没有可核对的校验和**。硬做只能为每个应用写一条易碎的
+专用规则，且无法保证下载到的是未被篡改的包。
+
+要让这类应用自动更新，可靠路径是**纳入 Homebrew**：等社区 cask，或自己向
+[homebrew-cask](https://github.com/Homebrew/homebrew-cask) 提 PR。之后的更新走插件
+现有通道，无需插件改任何代码 —— 而且能享受上面那套 sha256 校验。
+
 ### 为什么可能是「0 个可更新」
 
 插件**只对 Homebrew 管理的应用提供一键更新**：应用从 `/Applications` 等目录枚举出来，

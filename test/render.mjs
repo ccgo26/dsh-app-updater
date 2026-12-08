@@ -402,13 +402,14 @@ group("设置面板按平台显示开关");
   await tick();
   tree = rt.render();
   const macSwitches = byClass(tree, "appupd-switch");
-  ok(macSwitches.length === 6, "macOS 显示 6 个开关（跨平台 3 + macOS 专属 3）", macSwitches.length);
+  ok(macSwitches.length === 7, "macOS 显示 7 个开关（跨平台 3 + macOS 专属 4）", macSwitches.length);
   const labels = byClass(tree, "appupd-field-label").map(textOf);
   ok(!labels.includes("自动提权安装"), "macOS 不显示「自动提权安装」", labels);
   ok(!labels.includes("下载失败时回退 winget"), "macOS 不显示「下载失败时回退 winget」", labels);
   ok(labels.includes("包含非 Homebrew 应用"), "macOS 显示「包含非 Homebrew 应用」", labels);
   ok(labels.includes("查询官网更新源"), "macOS 显示「查询官网更新源」开关", labels);
   ok(labels.includes("包含 App Store 应用"), "macOS 显示「包含 App Store 应用」", labels);
+  ok(labels.includes("App Store 自动更新（mas）"), "macOS 显示「App Store 自动更新（mas）」开关", labels);
   ok(labels.includes("演练模式") && labels.includes("保留安装包"), "跨平台开关仍然显示", labels);
 }
 statePayload = baseState();
