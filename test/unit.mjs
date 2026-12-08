@@ -45,6 +45,8 @@ import {
   splitCaskVersion,
   mainVersionOf,
   isSameOrNewerThan,
+  isBuildOnlyVersion,
+  sameCaskVersion,
 } from "../lib/macos.js";
 import {
   parseAppUpdateYml,
@@ -2672,6 +2674,86 @@ ok(iinaNoPwd.hasUpdate === true, "非 pkg 型的可更新性不受 pkg 免密探
 /* 缺省参数（老调用方）必须不破 */
 const pkgDefault = buildMacosItems({ apps: pkgApps, brews: pkgBrews, outdated: new Map(), catalog: pkgCatalogIdx, official: new Map(), settings: {} });
 ok(pkgDefault.items.find((i) => i.name === "AweSun").hasUpdate === false, "缺省 pkgPasswordless=false：pkg 型仍需手动（老调用方不破）");
+
+
+group("1.5.3 纯构建号型 cask：不得与磁盘语义版本跨体系比较");
+{
+  const { brewMetadataStale, evaluateMacosUpdate } = await import("../lib/engine.js");
+
+  /* 现场（本机 state.json，brew:android-file-transfer）：
+       cask version = 5071136（纯构建号）
+       磁盘 CFBundleShortVersionString = 1.0.12
+       磁盘 CFBundleVersion            = 1.0.507.1136
+       结果：扫描报「有新版本」→ brew upgrade 空转 0.3s → 复核报
+       「更新未生效：装前 1.0.12，装后仍为 1.0.12，目标 5071136」。
+     根因是把 5071136 当成语义版本与 1.0.12 比较，isNewer 恒为真。 */
+  ok(isBuildOnlyVersion("5071136") === true, "5071136 识别为纯构建号");
+  ok(isBuildOnlyVersion("20260930") === true, "日期号 20260930 同样是纯构建号");
+  ok(isBuildOnlyVersion("20261123-0817") === true, "带 -hash 尾巴的日期号也被识别");
+  ok(isBuildOnlyVersion("1.0.12") === false, "1.0.12 是语义版本，不是纯构建号");
+  ok(isBuildOnlyVersion("4,2023.07") === false, "4,2023.07（alisama 系）主段短但不是纯构建号");
+  ok(isBuildOnlyVersion("2609-356,3c,5d") === false, "dolphin@dev 多段串不被误判");
+  ok(isBuildOnlyVersion("2.194.0.55976") === false, "2.194.0.55976 走原 splitCaskVersion 判据");
+  ok(isBuildOnlyVersion("") === false, "空串不判为纯构建号");
+
+  /* ★ 扫描侧现场重放：不能再列成「有新版本」 */
+  const afCat = parseCaskCatalog([{
+    token: "android-file-transfer", version: "5071136", name: ["Android File Transfer"],
+    artifacts: [{ app: ["Android File Transfer.app"], target: "/Applications/Android File Transfer.app" }],
+  }]);
+  const afBuilt = buildMacosItems({
+    apps: [{ path: "/Applications/Android File Transfer.app", bundleName: "Android File Transfer.app", name: "Android File Transfer", version: "1.0.12", bundleVersion: "1.0.507.1136", bundleId: "com.google.android.mtpviewer", appStore: false, system: false }],
+    brews: new Map([["android-file-transfer", "5071136"]]), outdated: new Map(), catalog: afCat, settings: {},
+  });
+  const af = afBuilt.items.find((i) => i.name === "Android File Transfer");
+  ok(!!af && af.hasUpdate === false, "★ 现场：目录版本 == brew 记录 → 判为已最新（不再误报）", { hasUpdate: af && af.hasUpdate });
+  ok(af.available === "", "已最新时不给可升级目标版本", af.available);
+
+  /* 反向守卫：真有新构建号时必须仍报得出来，不能被修成「永远已最新」 */
+  const afCat2 = parseCaskCatalog([{
+    token: "android-file-transfer", version: "6012456", name: ["Android File Transfer"],
+    artifacts: [{ app: ["Android File Transfer.app"] }],
+  }]);
+  const afBuilt2 = buildMacosItems({
+    apps: [{ path: "/Applications/Android File Transfer.app", bundleName: "Android File Transfer.app", name: "Android File Transfer", version: "1.0.12", bundleVersion: "1.0.507.1136", bundleId: "com.google", appStore: false, system: false }],
+    brews: new Map([["android-file-transfer", "5071136"]]), outdated: new Map(), catalog: afCat2, settings: {},
+  });
+  const af2 = afBuilt2.items.find((i) => i.name === "Android File Transfer");
+  ok(af2.hasUpdate === true && af2.available === "6012456", "★ 真有新构建号仍报可更新（不误伤）", { hasUpdate: af2.hasUpdate, available: af2.available });
+
+  /* ★ 复核侧现场重放：failed → ok */
+  const replay = evaluateMacosUpdate({ before: "1.0.12", after: "1.0.12", now: "5071136", target: "5071136", noOp: true, afterBundle: "1.0.507.1136" });
+  ok(replay.verdict === "ok", "★ 现场：复核不再报「更新未生效」", replay);
+
+  /* 空转且 brew 没记录到目标 → 说清「不可比」而不是谎报失败 */
+  const noRecord = evaluateMacosUpdate({ before: "1.0.12", after: "1.0.12", now: "", target: "5071136", noOp: true });
+  ok(noRecord.verdict === "unverifiable" && /纯构建号/.test(noRecord.reason), "空转且无 brew 记录 → 未复核（说清不可比，不谎报失败）", noRecord);
+
+  /* 磁盘 CFBundleVersion 含构建号 → ok（brew 记录缺失时的第二证据） */
+  const byBundle = evaluateMacosUpdate({ after: "1.0.12", afterBundle: "1.0.507.1136", target: "5071136" });
+  ok(byBundle.verdict === "ok" && /CFBundleVersion/.test(byBundle.reason), "CFBundleVersion 含目标构建号即判到位", byBundle);
+
+  /* 真的是失败时仍要报失败：brew 记录停在旧构建号 */
+  const realFail = evaluateMacosUpdate({ before: "5000000", after: "1.0.12", afterBundle: "1.0.500.0", now: "5000000", target: "6012456" });
+  ok(realFail.verdict === "failed" && /更新未生效/.test(realFail.reason), "brew 记录停旧构建号 → 仍如实报失败", realFail);
+
+  /* brewMetadataStale：逐字相同不算元数据落后 */
+  ok(brewMetadataStale({ target: "5071136", brewVersion: "5071136" }) === false, "★ 元数据同版本 → 不判为落后（不再建议 brew update）");
+  ok(brewMetadataStale({ target: "6012456", brewVersion: "5071136" }) === true, "meta 落后时仍能识别");
+
+  /* 回归：原有语义版本路径逐位不变 */
+  ok(brewMetadataStale({ target: "2.194.0.55976", brewVersion: "2.194.0.55924" }) === false, "原判据：2.194.0.55976 vs 55924 同一主版本 → 不算落后");
+  await_current: {
+    const wx = buildMacosItems({
+      apps: [{ path: "/Applications/WeChat.app", bundleName: "WeChat.app", name: "WeChat", version: "4.2.1", bundleVersion: "270601", bundleId: "com.tencent.xinWeChat", appStore: false, system: false }],
+      brews: new Map([["wechat", "4.2.1.9,270601"]]), outdated: new Map(),
+      catalog: parseCaskCatalog([{ token: "wechat", version: "4.2.1.9,270601", name: ["WeChat"], artifacts: [{ app: ["WeChat.app"] }] }]),
+      settings: {},
+    });
+    const row = wx.items.find((i) => i.name === "WeChat");
+    ok(row.hasUpdate === false, "语义版本路径不受影响：微信 4.2.1/270601 仍判已最新", row.hasUpdate);
+  }
+}
 
 /* ---------------- 结果 ---------------- */
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);
