@@ -35,8 +35,59 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          # 必须 >= 22.14.0：Trusted Publishing 的 OIDC 换票要求 Node 22.14+。
+          # 写 "22.x" 取最新的 22 系列（早已远超 22.14），下面还有一道运行时断言兜底。
+          node-version: "22.x"
+          # 刻意**不**设 registry-url：那个选项会往 .npmrc 里写一行
+          # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}`，而我们没有这个 secret，
+          # 展开后是空 token。空 token 会让 npm 走「已配置凭据」的分支，
+          # 反而抢在 OIDC 之前尝试认证 —— 实测会得到 401 而不是 OIDC 换票。
+          # registry 改用下面的 npm config set 显式指定，不碰 authToken。
+
+      # Trusted Publishing 的两条硬要求：npm CLI >= 11.5.1 且 Node >= 22.14.0。
+      # Node 22 自带的是 npm 10.x，**不认识 OIDC**。不升级 npm 的话，
+      # npm publish 会退回去找 NODE_AUTH_TOKEN —— 而 OIDC 方案里仓库根本没有这个
+      # secret，于是报 401/403，且错误信息完全看不出是版本问题。
+      # 所以这里既升级、又断言，让失败点直接指向真因。
+      - name: Ensure npm >= 11.5.1 and node >= 22.14.0 (OIDC requirements)
+        run: |
+          npm install -g npm@^11.5.1
+          echo "npm $(npm --version) / node $(node --version)"
+          node -e '
+            const { execSync } = require("child_process");
+            const cmp = (a, b) => {
+              const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+              for (let i = 0; i < 3; i += 1) {
+                const x = pa[i] || 0, y = pb[i] || 0;
+                if (x !== y) return x - y;
+              }
+              return 0;
+            };
+            const npmV = execSync("npm --version").toString().trim();
+            const nodeV = process.version.replace(/^v/, "");
+            const bad = [];
+            if (cmp(npmV, "11.5.1") < 0) bad.push(`npm ${npmV} < 11.5.1`);
+            if (cmp(nodeV, "22.14.0") < 0) bad.push(`node ${nodeV} < 22.14.0`);
+            if (bad.length) {
+              console.error("❌ 不满足 Trusted Publishing 要求：" + bad.join("、"));
+              process.exit(1);
+            }
+            console.log("✓ npm " + npmV + " / node " + nodeV + " 满足 OIDC 要求");
+          '
+
+      # OIDC 的前提是「没有任何静态凭据」。这里显式设好 registry，
+      # 并断言 .npmrc 里没有 authToken 残留 —— 有残留就会静默走 token 认证，
+      # 表现成 401/404，而不是明确的「OIDC 没走通」。
+      - name: Configure registry and assert no static token
+        run: |
+          npm config set registry https://registry.npmjs.org/
+          echo "--- effective npmrc ---"
+          cat ~/.npmrc 2>/dev/null || echo "(no ~/.npmrc)"
+          if grep -q "_authToken" ~/.npmrc 2>/dev/null; then
+            echo "❌ ~/.npmrc 里残留 _authToken，会抢在 OIDC 之前做静态认证"
+            exit 1
+          fi
+          echo "✓ 无静态凭据，将走 OIDC 换票"
 
       # 三套测试必须全绿才允许发版（与 RELEASING.md 的清单一致）。
       # 测试用注入参数模拟 win32/darwin，不依赖真实系统，Linux 上能跑。
@@ -49,10 +100,13 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME#v}"
           PKG=$(node -p "require('./package.json').version")
-          CL=$(grep -m1 -oE '[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md)
+          # 只认 CHANGELOG 的 `## [x.y.z]` 标题行，不抓全文第一个版本号 ——
+          # 正文里出现旧版本号（例如「1.3.12 立下的准则」）时，全文抓取会拿错。
+          CL=$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
           echo "tag=$TAG package.json=$PKG CHANGELOG=$CL"
           [ "$TAG" = "$PKG" ] || { echo "❌ tag 与 package.json 版本不一致"; exit 1; }
           [ "$TAG" = "$CL" ]  || { echo "❌ tag 与 CHANGELOG 顶部版本不一致"; exit 1; }
+          echo "✓ 版本一致：$TAG"
 
       # 资产名必须恰好是 dsh-app-updater.tgz（不带版本号）：
       # README 与各插件市场用的是 releases/latest/download/dsh-app-updater.tgz，
@@ -74,6 +128,12 @@ jobs:
             flag && /^## \[/ {exit}
             flag {print}
           ' CHANGELOG.md > /tmp/notes.md
+          # 空说明会让 Release 变成一条空白记录（gh 也可能直接报错），
+          # 所以这里明确拦下并提示去补 CHANGELOG。
+          if [ ! -s /tmp/notes.md ]; then
+            echo "❌ CHANGELOG.md 里没有 ${TAG#v} 这一节，Release 说明会是空的"
+            exit 1
+          fi
           head -3 /tmp/notes.md
           gh release create "$TAG" dsh-app-updater.tgz \
             --title "$TAG" --notes-file /tmp/notes.md
@@ -87,7 +147,8 @@ jobs:
           grep -qx 'dsh-app-updater.tgz' /tmp/assets.txt \
             || { echo "❌ 资产名不是 dsh-app-updater.tgz"; exit 1; }
 
-      # Trusted Publishing：不需要 NODE_AUTH_TOKEN，npm 用 OIDC 身份换临时凭据。
-      # 顺带生成 provenance（来源证明），让下载方能验证这个包确实由本仓库构建。
+      # Trusted Publishing：不需要 NODE_AUTH_TOKEN，npm 用 GitHub 的 OIDC 身份换临时凭据。
+      # 这条路径下 provenance（来源证明）**自动生成**，不用再传 --provenance ——
+      # 多传那个 flag 在部分 npm 版本里反而会因为找不到 sigstore 而报错。
       - name: Publish to npm
-        run: npm publish --access public --provenance
+        run: npm publish --access public
