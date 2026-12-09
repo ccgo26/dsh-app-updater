@@ -1,0 +1,93 @@
+name: Release
+
+# 打 tag 即发版：测试 → 建 GitHub Release → 发布到 npm。
+#
+# 为什么用 OIDC（Trusted Publishing）而不是 NPM_TOKEN：
+#   - 传统 token 最长 90 天就过期，每季度都要重新手动生成、手动填进仓库 secret；
+#   - 而且 npm 已经要求发布必须过 2FA，会话登录拿到的 token 根本发不了包
+#     （实测 403 "granular access token with bypass 2fa enabled is required"）。
+#   - Trusted Publishing 不需要任何长期密钥：npm 直接信任 GitHub Actions 的
+#     OIDC 身份（仓库 + workflow 文件名），一次配置，永久有效。
+#
+# 配置方式（只需做一次，在 npm 网站上）：
+#   https://www.npmjs.com/package/dsh-app-updater/access
+#   → Trusted Publishing → 填 GitHub 用户 ccgo26 / 仓库 dsh-app-updater /
+#     workflow 文件名 release.yml
+#
+# 之后发版流程变成：
+#   git tag v1.5.4 && git push origin v1.5.4
+# 剩下的（测试、GitHub Release、npm publish）全部自动完成。
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # 建 Release、上传资产
+  id-token: write # 换 OIDC token 给 npm，必需
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      # 三套测试必须全绿才允许发版（与 RELEASING.md 的清单一致）。
+      # 测试用注入参数模拟 win32/darwin，不依赖真实系统，Linux 上能跑。
+      - name: Test
+        run: npm test
+
+      # 版本一致性：tag 名、package.json、CHANGELOG 顶部必须说的是同一个版本。
+      # 漏了这一步就会出现「tag 是 1.5.4、包里还是 1.5.3」这种发出去才发现的事故。
+      - name: Verify version consistency
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG=$(node -p "require('./package.json').version")
+          CL=$(grep -m1 -oE '[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md)
+          echo "tag=$TAG package.json=$PKG CHANGELOG=$CL"
+          [ "$TAG" = "$PKG" ] || { echo "❌ tag 与 package.json 版本不一致"; exit 1; }
+          [ "$TAG" = "$CL" ]  || { echo "❌ tag 与 CHANGELOG 顶部版本不一致"; exit 1; }
+
+      # 资产名必须恰好是 dsh-app-updater.tgz（不带版本号）：
+      # README 与各插件市场用的是 releases/latest/download/dsh-app-updater.tgz，
+      # latest/download 按字面取文件名，带版本号会让链接在下次发版时 404。
+      - name: Build package asset
+        run: |
+          npm pack --silent
+          mv dsh-app-updater-*.tgz dsh-app-updater.tgz
+          tar -tzf dsh-app-updater.tgz | head -5
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          # 从 CHANGELOG 里抽出本版本那一节当说明
+          awk -v ver="$TAG" '
+            $0 ~ "^## \\[" substr(ver,2) "\\]" {flag=1; print; next}
+            flag && /^## \[/ {exit}
+            flag {print}
+          ' CHANGELOG.md > /tmp/notes.md
+          head -3 /tmp/notes.md
+          gh release create "$TAG" dsh-app-updater.tgz \
+            --title "$TAG" --notes-file /tmp/notes.md
+
+      # 发布后立刻断言资产名，防「人肉 mv 漏做」到下一次发版才暴露 404
+      - name: Assert asset name
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | tee /tmp/assets.txt
+          grep -qx 'dsh-app-updater.tgz' /tmp/assets.txt \
+            || { echo "❌ 资产名不是 dsh-app-updater.tgz"; exit 1; }
+
+      # Trusted Publishing：不需要 NODE_AUTH_TOKEN，npm 用 OIDC 身份换临时凭据。
+      # 顺带生成 provenance（来源证明），让下载方能验证这个包确实由本仓库构建。
+      - name: Publish to npm
+        run: npm publish --access public --provenance
