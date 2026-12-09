@@ -53,20 +53,48 @@ node test/harness.mjs --scan   # 宿主半身跑真实 HTTP（非计分工具；
 
 ## 3. 发布到 npm
 
-npm 目前要求发布必须通过 2FA，或使用**开启 Bypass 2FA 的 Granular Access Token**：
+### 3.1 首选：推 tag 让 CI 自动发（不需要任何凭据）
+
+仓库配好了 `.github/workflows/release.yml`，走 npm **Trusted Publishing（OIDC）**：
 
 ```bash
-# 方式 A：账号已开 2FA
-npm publish --access public --otp=<6 位动态码>
+git tag v<version> && git push origin v<version>
+```
 
-# 方式 B：用带 Bypass 2FA 的 token（写入临时 userconfig，别写进仓库）
+CI 会自动完成：三套测试 → 版本一致性校验 → 建 GitHub Release（含资产名断言）→
+`npm publish`（provenance 自动生成）。
+
+**这条路不需要你登录、不需要 token、不需要 2FA，也不会过期。**
+
+> 一次性配置（已配好，换账号/换仓库才需要重做）：
+> https://www.npmjs.com/package/dsh-app-updater/access → Trusted Publishing
+> → GitHub Actions，填用户 `ccgo26`、仓库 `dsh-app-updater`、workflow `release.yml`。
+>
+> CI 侧有三条硬要求，workflow 里已显式处理，改 workflow 时别删：
+> 1. **npm CLI >= 11.5.1 且 Node >= 22.14.0** —— Node 22 自带 npm 10.x，不认识 OIDC；
+> 2. **不能设 `registry-url`** —— 它会往 `.npmrc` 写一行空 `_authToken`，
+>    让 npm 走静态凭据分支、抢在 OIDC 之前认证；
+> 3. **不要传 `--provenance`** —— OIDC 路径下 provenance 自动生成，
+>    多传该 flag 在部分 npm 版本会因找不到 sigstore 而报错。
+
+### 3.2 手动发布（CI 不可用时）
+
+npm 已强制发布必须过 2FA。**会话登录拿到的 token 发不了包**
+（会报 403 `granular access token with bypass 2fa enabled is required`），
+`--otp` 也只对旧式会话令牌有效。所以只能用**开启了 Bypass 2FA 的
+Granular Access Token**（最长 90 天，到期要重新生成）：
+
+```bash
+# 令牌写入临时 userconfig，别写进仓库
 npm publish --access public --userconfig=<某个仓库外的 .npmrc>
 ```
 
-> 注意：带 Bypass 2FA 的令牌可以做发布，但**不能**做 `npm unpublish` / 账号类操作，
+> 带 Bypass 2FA 的令牌可以做发布，但**不能**做 `npm unpublish` / 账号类操作，
 > 那些仍然需要在网页上以 2FA 完成。
 
 ## 4. 打 GitHub Release（附预构建包）
+
+用 CI 发版时这一步已自动完成，下面是手动兜底：
 
 ```bash
 npm pack --silent                       # 产出 dsh-app-updater-<version>.tgz
@@ -88,6 +116,8 @@ gh release view v<version> --json assets --jq '.assets[].name' \
 
 ## 4.5 发版检查清单（照着勾）
 
+**用 CI 发版（推荐）时，只有 ①②③ 是你要做的**，剩下 CI 全包：
+
 ```bash
 # ① 同步与推送
 git pull --rebase origin main
@@ -97,23 +127,36 @@ git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)
 # ② 三套测试必须全绿
 npm test
 
-# ③ 资产名断言（防止人肉 mv 漏做）
-#    gh release view ... | grep -qx 'dsh-app-updater.tgz'（见上文）
-
-# ④ 改名 / 回退后核对各市场 sourceUrl 仍指向当前仓库（1.3.6 / 1.3.7 的教训）
-
 # ③ 版本一致：package.json / CHANGELOG 顶部 / 即将打的 tag
 grep '"version"' package.json
-head -5 CHANGELOG.md | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+'
+grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md
 
-# ④ 发布 npm
+# ④ 打 tag 并推送 → CI 自动测试、建 Release、发 npm
+git tag v<version> && git push origin v<version>
+```
+
+手动发版（CI 不可用）时，在上面基础上补：
+
+```bash
+# ⑤ 手动发布 npm（需要 Bypass 2FA 的 GAT，见 3.2）
 npm publish --access public
 
-# ⑤ 发布后核对 gitHead 指向的提交真实存在于 GitHub
+# ⑥ 资产名断言（防止人肉 mv 漏做）
+#    gh release view ... | grep -qx 'dsh-app-updater.tgz'（见 4 节）
+
+# ⑦ 改名 / 回退后核对各市场 sourceUrl 仍指向当前仓库（1.3.6 / 1.3.7 的教训）
+
+# ⑧ 发布后核对 gitHead 指向的提交真实存在于 GitHub
 curl -s https://registry.npmjs.org/dsh-app-updater/<version> \
   | python3 -c "import json,sys;d=json.load(sys.stdin);print('gitHead:',d['gitHead'])"
 # 拿上面打印的 sha 去 GitHub 查，必须 200（422/404 说明没推）
 ```
+
+> **gitHead 必须是 GitHub 上真实存在的提交。** 1.5.3 踩过：用 GitHub API 的
+> `POST /git/commits` 重建提交时，服务端会用**它自己的**作者信息与当前时间，
+> 生成的 SHA 与本地不同（1.5.3 时就变成 `d574e32` vs 本地 `6b3849e`），
+> 于是 npm 的 `gitHead` 指向一个 GitHub 上 404 的提交。
+> 走 API 推送后记得**再用 `git push` 把本地提交推上去**，让 main 指向真实 SHA。
 
 > **别只看 npm view 就以为没发出去**：国内默认 registry 常是
 > `registry.npmmirror.com`，镜像有缓存延迟，刚发布时它仍显示旧版本。
