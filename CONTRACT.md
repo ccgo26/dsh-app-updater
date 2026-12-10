@@ -60,75 +60,37 @@
 
 ### GET /dsh-app-updater/state.json
 
-```jsonc
-{
-  "ok": true,
-  "platform": "win32",
-  "env": { "platform": "win32", "family": "windows", "osName": "Windows 11", "osVersion": "10.0.26300", "osBuild": "26300", "arch": "x64", "archLabel": "x64（AMD64）", "wingetArch": "x64", "cpuModel": "13th Gen Intel(R) Core(TM) i7-13700K", "cpuCount": 24 },
-  "envSummary": "Windows 11（build 26300） · x64（AMD64）",
-  "engine": { "id": "winget", "available": true, "version": "1.29.380" },
-  "capabilities": { "scan": true, "update": true, "checkVersions": true, "storeAppsIncluded": true, "note": "" },
-  "winget": { "available": true, "version": "v1.29.380", "path": "C:\\...\\winget.exe" },
-  "phase": "idle",                 // idle | scanning | updating
-  "scan": { "running": false, "startedAt": 0, "finishedAt": 0, "error": null },
-  "update": { "running": false, "total": 0, "done": 0, "current": null, "error": null },
-  "apps": { "scannedAt": 0, "stats": { "total": 0, "upgradable": 0, "unsupported": 0 }, "items": [], "engine": "winget" },
-  "log": [ { "at": 0, "level": "info|warn|error|success", "text": "..." } ],
-  // settings 的完整键表与默认值**不在这里抄**（抄必然漂移，历史上这份示例就漏了
-  // useMas / downloadThreads / useMultiThreadDownload）。以 defaultSettings() 为准，
-  // 键集合由 test/contract.mjs 断言。
-  "settings": { /* 见 lib/state.js defaultSettings()，15 个键，按平台裁剪后下发 */ },
-  // 写接口必须带回的 CSRF token（进程内生成、不落盘）；saveError 为最近一次写盘失败原因
-  "csrfToken": "<hex>", "saveError": null,
-  // 准入现状，供界面与复核确认当前走哪条路径（默认 "deny" 不会出现在能读到响应的地方）
-  "admission": { "mode": "connection|connection+loopback-legacy|loopback-legacy-optin|deny", "service": true, "allowLegacyLoopback": false, "warning": null },
-  // 1.4.0 起：底部版本信息区数据源（只读）。version 来自 package.json，
-  // updatedAt 来自 CHANGELOG.md 顶部日期，浏览器不直接 require
-  "pluginInfo": { "version": "<package.json version>", "updatedAt": "<CHANGELOG 顶部日期>", "packageName": "dsh-app-updater" },
-  // 1.4.1：被记下「官网下载源 403」的应用个数（只下发计数，不暴露内部记录表）
-  "sourceFailureCount": 0
-}
-```
+顶层字段清单（20 个）与 `apps.json` 的 5 个字段由 `test/contract.mjs` 对**真实响应**断言，
+这里不抄示例 —— 抄过，结果漏了 `catalogMeta` 并把 `pluginInfo.version` 写死成 1.4.1。
 
-`apps.items[]`（单条应用）：
+只写几条从字段名读不出来的语义：
 
-```jsonc
-{
-  "id": "Google.Chrome",            // winget id；注册表项 "reg:<key>"；macOS 由 Homebrew 管理的是 "brew:<cask token>"，其余 "macapp:<bundle id>"
-  "name": "Google Chrome",
-  "version": "155.0.8059.85",       // 已安装版本，未知时 ""
-  "available": "156.0.8078.48",     // 可升级到的版本，无更新时 ""
-  "publisher": "Google LLC",
-  "source": "winget",               // winget | msstore | registry | homebrew | appstore | app
-  "installLocation": "C:\\Program Files\\Google\\Chrome\\Application",
-  "hasUpdate": true,
-  "updateSupported": true,          // 本插件能否驱动更新
-  "reason": null,                   // null | "not-in-catalog" | "not-managed" | "unknown-version" | "pinned" | "store-managed" | "store-needs-sudo" | "store-current" | "system-component" | "arch-mismatch" | "app-missing" | "source-unavailable"
-  // 1.4.1：reason="source-unavailable" 的行额外带（上次更新时官网下载源返回 403）：
-  "latestNewer": true,             // 让它落进「需手动」分段并被「未收录」排除
-  "latestVersion": "4.47.0.5146",
-  "latestVia": "source-failure",
-  "adoptHint": "发布方下载源返回 403……请等待发布方修复，或到官网手动下载新版安装",
-  "sourceFailedAt": 1794563752223
-  "kind": "cask",                   // null（Windows 行与未识别）| "cask" | "app"。注意：exe/msi/msix/inno
-                                    // 属于另一个字段 installerType，不是这里
-  // 1.3.18 起，仅 `reason: "app-missing"` 的行额外带：
-  "missingPaths": ["/Applications/Thunder.app"],  // 磁盘上找不到、但 cask 声明过的 .app 路径
-  "cleanedResidual": true          // 可选：本次扫描是否已自动清掉 Homebrew 残留记账
-}
-```
+- **`csrfToken` 是写接口的通行证**：由本接口下发、进程内生成、不落盘。前端每次
+  `refresh()` 后缓存它，写请求带上；重启 DSH 即失效。
+- **`admission.mode` 标明当前走哪条准入路径**：`connection`（正常）/
+  `loopback-legacy-optin`（用户显式开的兼容模式）/ `deny`。`deny` 不会出现在能读到响应的
+  地方 —— 它在响应到达之前就 403 了，所以「拿不到响应」本身就是 `deny` 的信号。
+- **`pluginInfo.updatedAt` 来自 CHANGELOG 顶部日期**，`version` 来自 `package.json`。
+  两者都是只读推导，浏览器不直接 require 仓库文件。
+- **`sourceFailureCount` 只下发计数**，不暴露内部记录表 —— 那个表里有完整 id 列表，
+  前端不需要，也不该拿。
 
-`reason` 里的 `not-managed` 是 macOS 专用：应用在标准目录里枚举到了，但不是由 Homebrew 管理
-（拖 DMG / 手动安装），所以能列出、不能一键更新。`source` 的 `app` / `appstore` 同理只出现在
-macOS。macOS 的扫描范围是 `/Applications`、`/Applications/Utilities`、`/System/Applications`
-（及其 `Utilities`）与 `~/Applications`；装在别处的应用不在范围内。
+`apps.items[]` 单条应用的字段同样见回复本身；其中 `reason` 的取值域由
+`REASON_TEXT` 的键表唯一确定（`test/contract.mjs` 双向断言）。
 
-`reason: "app-missing"`（1.3.18）：Homebrew 仍记着这个 cask，但 cask 声明的 `.app` 在磁盘上
-已全部不存在（用户删掉 / 移走了应用）。`brew upgrade` 会在卸载旧版阶段报
-`It seems the App source '...' is not there.` 并失败，因此这类行**不再**标为可更新
-（`hasUpdate=false`、`updateSupported=false`、`available=""`），扫描时另尝试用
-`brew uninstall --cask <token>` 自动清理残留记账（尽力而为，失败不影响扫描结果）。
-字体 / 命令行等没有 `.app` artifact 的 cask 不受此判定影响。
+下面几条是**判断**而非字段说明：
+
+- `reason: "not-managed"` 是 macOS 专用：应用在标准目录里枚举到了，但不是 Homebrew 装的
+  （拖 DMG / 手动安装），能列出、不能一键更新。`source` 的 `app` / `appstore` 同理只在 macOS。
+  macOS 扫描范围是 `/Applications`、`/Applications/Utilities`、`/System/Applications`
+  （及其 `Utilities`）与 `~/Applications`；**装在别处的应用看不到，这不是漏扫**。
+- `reason: "app-missing"`（1.3.18）：Homebrew 还记着这个 cask，但 cask 声明的 `.app`
+  在磁盘上全没了。`brew upgrade` 会在卸载旧版阶段报
+  `It seems the App source '...' is not there.` 并失败，所以这类行**不再**标为可更新，
+  扫描时另试 `brew uninstall --cask <token>` 清理残留记账（尽力而为，失败不影响扫描）。
+  字体 / 命令行等没有 `.app` artifact 的 cask 不受此判定影响。
+- `kind` 只有 `null` / `"cask"` / `"app"` 三个值。`exe` / `msi` / `msix` / `inno` 是
+  **另一个字段** `installerType` 的取值 —— 混用会让人写出漏分支的 switch（已加断言）。
 
 ### POST /dsh-app-updater/scan
 

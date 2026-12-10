@@ -2760,6 +2760,32 @@ group("1.5.3 纯构建号型 cask：不得与磁盘语义版本跨体系比较")
   }
 }
 
+/* ---------------- 数值型设置：类型必须保持 number ---------------- */
+group("数值型设置的类型");
+{
+  /* 真实 bug：updateSettings 曾把所有非布尔值 String() 化，
+     导致 downloadThreads 落盘成 "16"，`typeof === "number"` 静默失效。
+     这条断言钉住「存进去还是 number」。 */
+  const { Store: StoreCls, defaultSettings: ds } = await import("../lib/state.js");
+  const st = new StoreCls();
+  st.state.settings = { ...ds() };
+
+  const out = st.updateSettings({ downloadThreads: 8 });
+  ok(out.downloadThreads === 8 && typeof out.downloadThreads === "number", "downloadThreads 存为 number 而非字符串", {
+    value: out.downloadThreads,
+    type: typeof out.downloadThreads,
+  });
+
+  /* 非法数值回落默认值，绝不留 NaN（NaN 会让 JSON 变成 null，读侧再炸一次） */
+  const bad = st.updateSettings({ downloadThreads: "abc" });
+  ok(Number.isFinite(bad.downloadThreads), "非法数值回落为有限数（不产生 NaN）", { value: bad.downloadThreads });
+
+  /* 布尔键与字符串键的既有语义不能被这次改动带偏 */
+  const mixed = st.updateSettings({ dryRun: true, downloadDir: "/tmp/x" });
+  ok(mixed.dryRun === true && typeof mixed.dryRun === "boolean", "布尔键仍是 boolean");
+  ok(mixed.downloadDir === "/tmp/x" && typeof mixed.downloadDir === "string", "字符串键仍是 string");
+}
+
 /* ---------------- 结果 ---------------- */
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);
 process.exit(failures === 0 ? 0 : 1);

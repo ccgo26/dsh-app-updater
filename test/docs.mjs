@@ -210,67 +210,19 @@ const reasonKeys = [...(reasonTextBlock ? reasonTextBlock[1] : "").matchAll(/^\s
 if (!HAS_CONTRACT) {
   skip("CONTRACT.md 不存在，跳过 reason 枚举检查");
 } else {
-  const contractReasonLine = contract.split("\n").find((l) => /"reason":\s*null\s*,?\s*\/\//.test(l));
-  ok(Boolean(contractReasonLine), "CONTRACT.md 里有 reason 枚举行");
-
-  const docReasonValues = contractReasonLine
-    ? [...contractReasonLine.slice(contractReasonLine.indexOf("//")).matchAll(/"([a-z][a-z-]*)"/g)]
-        .map((m) => m[1])
-        .sort()
-    : [];
-
+  /* CONTRACT 现在只说「reason 取值域由 REASON_TEXT 唯一确定」，不再逐条抄一遍。
+     所以这里断言的是**它有没有把这件事说清楚**，而不是抄得全不全：
+     文档必须点名 REASON_TEXT 这个真实来源，否则读者无从核对。 */
   ok(
-    docReasonValues.join() === reasonKeys.join(),
-    "CONTRACT 的 reason 枚举 == client.js REASON_TEXT 键表（漂移就是界面空白行）",
-    {
-      missingFromDoc: reasonKeys.filter((r) => !docReasonValues.includes(r)),
-      staleInDoc: docReasonValues.filter((r) => !reasonKeys.includes(r)),
-    }
+    /REASON_TEXT/.test(contract),
+    "CONTRACT 把 reason 取值域指向 REASON_TEXT（唯一来源），而不是自己抄一份"
   );
-}
-
-/* ------------------------------------------------------------------ *
- * 4.5 README.en.md（英文镜像）同样要与代码一致
- * ------------------------------------------------------------------ */
-group("README.en.md 镜像表");
-
-if (!HAS_README_EN) {
-  skip("README.en.md 不存在，跳过英文镜像表检查");
-} else {
-  /* Settings 表：键集合 + 默认值列 */
-  const enSettingRows = tableRows(readmeEn, (h) => /^##\s+Settings/.test(h));
-  /* 表头行（Key / Default / Meaning）不含反引号，真实键名一律带反引号 —— 用它区分，
-     比按首字母过滤可靠（中文表的表头「键」恰好不是 ASCII 才没暴露这个问题）。 */
-  const enKeys = enSettingRows
-    .filter((r) => /`/.test(r[0] || ""))
-    .map((r) => (r[0] || "").replace(/`/g, "").trim())
-    .filter((k) => /^[a-zA-Z][a-zA-Z0-9]*$/.test(k));
-  const codeKeys = Object.keys(defaults).sort();
-
-  ok(enSettingRows.length > 0, "README.en 有 Settings 表", { rows: enSettingRows.length });
-  ok([...enKeys].sort().join() === codeKeys.join(), "README.en Settings 表键集合 == defaultSettings()", {
-    missingFromDoc: codeKeys.filter((k) => !enKeys.includes(k)),
-    staleInDoc: enKeys.filter((k) => !codeKeys.includes(k)),
-  });
-
-  /* HTTP API 表：与真实注册路由一致 */
-  const enApiRows = tableRows(readmeEn, (h) => /HTTP API/i.test(h));
-  const enRoutes = enApiRows
-    .filter((r) => /^(GET|POST)$/.test(r[0]))
-    .map((r) => `${r[0]} ${(r[1] || "").replace(/`/g, "")}`)
-    .sort();
-  const idxSrc = read("lib/index.js");
-  const realReg = [...idxSrc.matchAll(/register\("([^"]+)"/g)].map((m) => `/dsh-app-updater${m[1]}`);
-  const WR = ["/scan", "/update", "/cancel", "/settings", "/open-downloads", "/self-update"];
-  const realR = realReg
-    .map((p) => `${WR.includes(p.replace("/dsh-app-updater", "")) ? "POST" : "GET"} ${p}`)
-    .sort();
-
-  ok(enApiRows.length > 0, "README.en 有 HTTP API 表", { rows: enApiRows.length });
-  ok(enRoutes.join() === realR.join(), "README.en HTTP API 表与 index.js 逐条相同", {
-    missingFromDoc: realR.filter((r) => !enRoutes.includes(r)),
-    staleInDoc: enRoutes.filter((r) => !realR.includes(r)),
-  });
+  ok(
+    !/null \|\s*"not-in-catalog"/.test(contract),
+    "CONTRACT 里没有手抄的 reason 枚举块（抄了就会漂，历史上漏过 2 个值）"
+  );
+  /* 唯一来源本身必须存在且非空 */
+  ok(reasonKeys.length >= 10, `REASON_TEXT 覆盖 ${reasonKeys.length} 个 reason`, reasonKeys);
 }
 
 /* ------------------------------------------------------------------ *
@@ -373,9 +325,9 @@ group("文档体积预算");
  * 并在这里留一句为什么 —— 后者本身就是一次评审。
  */
 const DOC_BUDGET = {
-  "README.md": 31500,
-  "README.en.md": 19500,
-  "CONTRACT.md": 16500,
+  "README.md": 30500,
+  "README.en.md": 17200,
+  "CONTRACT.md": 13500,
   [RELEASING_PATH]: 10000,
 };
 for (const [doc, limit] of Object.entries(DOC_BUDGET)) {

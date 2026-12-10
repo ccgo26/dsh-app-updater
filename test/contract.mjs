@@ -432,6 +432,46 @@ ok(badKinds.length === 0, "item.kind 取值域 ⊆ {null, cask, app}（exe/msi/m
 ok(/installerType/.test(engineSource), "engine.js 里存在独立的 installerType 字段");
 
 /* ------------------------------------------------------------------ *
+ * 8.4 state.json / apps.json 的顶层字段表
+ * ------------------------------------------------------------------ */
+group("state.json 顶层字段");
+
+/**
+ * CONTRACT.md 曾用 2.3KB 的 jsonc 示例复述这张字段表 —— 复述必然漂移
+ * （实测示例漏了 catalogMeta，还写死了 pluginInfo 的版本号）。
+ * 这里改成对**真实响应**断言，文档只留字段语义与判断。
+ */
+const stKeys = Object.keys(stateRes).sort();
+const EXPECTED_STATE_KEYS = [
+  "admission", "apps", "capabilities", "catalogMeta", "csrfToken", "downloadDir",
+  "engine", "env", "envSummary", "log", "ok", "phase", "platform",
+  "pluginInfo", "saveError", "scan", "settings", "sourceFailureCount", "update", "winget",
+].sort();
+
+ok(
+  stKeys.join() === EXPECTED_STATE_KEYS.join(),
+  "state.json 顶层字段 == 契约常量（加减字段必须显式登记）",
+  {
+    missing: EXPECTED_STATE_KEYS.filter((k) => !stKeys.includes(k)),
+    extra: stKeys.filter((k) => !EXPECTED_STATE_KEYS.includes(k)),
+  }
+);
+
+const appsBody = await (await fetch(base + "/dsh-app-updater/apps.json")).json();
+ok(
+  Object.keys(appsBody).sort().join() === ["items", "ok", "scannedAt", "stats", "warnings"].join(),
+  "apps.json 顶层字段固定为 items/ok/scannedAt/stats/warnings",
+  { actual: Object.keys(appsBody).sort() }
+);
+
+/* pluginInfo 必须是活的版本号，不能写死（文档示例里曾写死 1.4.1） */
+ok(
+  stateRes.pluginInfo && stateRes.pluginInfo.version === pkg.version,
+  "pluginInfo.version 来自 package.json 而非写死",
+  { got: stateRes.pluginInfo && stateRes.pluginInfo.version, want: pkg.version }
+);
+
+/* ------------------------------------------------------------------ *
  * 8.5 平台差异：哪些路由只在某个平台真有作用
  * ------------------------------------------------------------------ */
 group("平台差异");

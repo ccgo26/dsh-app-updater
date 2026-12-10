@@ -305,43 +305,25 @@ curl -X POST -H "Content-Type: application/json" \
 
 ## 安全边界
 
-- **路由默认拒绝，认证交给宿主**（1.4.5 起）：路由以 `auth: "required"` 注册，宿主先做
-  Host/Origin 信任校验与浏览器会话 / API 认证，通过后把 `peer` 交进 handler；拿到 `peer`
-  即放行，插件**不再重复认证**。被拒响应带 `X-DSH-Admission: denied`。
-- **兼容模式默认关闭**（1.3.1 起）：宿主没有 `connection` 服务时**不再**「仅凭回环地址放行」，
-  一律 `403`。旧宿主上确实需要时，必须由你**显式**开启，二选一：
-  - 插件配置（`cordis.patch.yml` 里覆盖同名条目）：
+机制的**实现**看代码与断言（`test/contract.mjs` 守写闸门、`test/deny.mjs` 守默认拒绝）。
+这里只写三条从代码里读不出来的**理由**：
 
-    ```yaml
-    - id: dsh-app-updater
-      config:
-        allowLegacyLoopback: true
-    ```
+- **为什么默认拒绝，而不是「回环就放行」**：任何本机进程都能从回环发请求，
+  「仅凭回环」等于没有准入。所以没有 `connection` 服务时一律 `403`；旧宿主确实需要时
+  必须**显式**开兼容模式（`allowLegacyLoopback: true` 或
+  `DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK=1`），且响应头标明走的是降级路径，
+  让人一眼看出「当前没有真准入」。
+- **为什么兼容模式还要查 Origin**：豁免路径拒绝跨站浏览器请求（`Origin` / `Referer` 与
+  本次 `Host` 不同源，或 `Sec-Fetch-Site: cross-site`）。这几个头浏览器**禁止脚本伪造**，
+  所以判定可靠：第三方网页的无 Cookie `fetch(…/update)` 不可能驱动「下载 + 提权安装」，
+  而本机脚本与宿主 IPC 桥（不带这些头）不受影响。
+- **为什么执行前要本地复核 SHA-256**：`winget download` 已用清单里的 `InstallerSha256`
+  验过一次，但那个文件紧接着要**以管理员身份执行**，中途被替换或损坏必须拦住 ——
+  所以流盘后再算一次，不一致就不执行、改走兜底。清单里配不出本次架构的哈希时跳过并记录，
+  **绝不拿别的架构的哈希误判**。
 
-  - 或启动 DSH 前设置环境变量 `DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK=1`。
-
-  开启后：放行的回环请求带 `X-DSH-Admission: loopback-legacy-optin` 与
-  `X-DSH-Admission-Warning`，`state.json` / `health.json` 的 `admission` 字段会标明 `mode: "loopback-legacy-optin"`，设置页顶部也会出现红色提示条；日志里记一条 `warn`。
-- **兼容模式的来源围栏（1.3.5 起）**：豁免路径拒绝「跨站浏览器请求」——`Origin` / `Referer`
-  存在且与本次请求的 `Host` 不同源，或 `Sec-Fetch-Site: cross-site`，一律 `403`。
-  浏览器禁止脚本伪造这几个头（forbidden header），所以判定可靠：任意第三方网页的
-  无 Cookie `fetch(…/update)` 不再可能驱动「下载 + 提权安装」；本机脚本与宿主 IPC 桥
-  （不带这些头）不受影响。
-- **写操作还要显式确认**：`scan` / `update` / `cancel` / `settings` / `open-downloads` 必须带 `confirm:true`。
-- **不猜测静默参数**：优先用发布方在清单里声明的 `Silent` 参数；清单缺失时才按安装包类型用保守的默认开关。
-- **执行前本地复核 SHA-256（1.3.5 起）**：`winget download` 完成后，按随包清单的
-  `InstallerSha256` 对流盘的安装包重新计算一次哈希再执行——这个文件紧接着可能以管理员
-  身份运行，中途被替换或损坏必须拦住；不一致就不执行、改用兜底。清单里配对不出本次
-  架构的哈希时跳过并记录，绝不拿别的架构的哈希误判。
-- **需要管理员时自动提权**：机器级安装包（MSI、写入 `Program Files`）交给
-  `Start-Process -Verb RunAs` 的提权副本执行（可在设置里关掉「自动提权安装」）；
-  UAC 为「始终通知」时每次安装会弹一次确认。
-- **安装后复核版本**：用「安装前 / 安装后 / 目标」三个版本判断这次更新是否真的生效 ——
-  退出码 0 不再等于成功（机器级安装包在没提权时会静默退出 0 却什么都没装）。
-- **不做系统组件更新**：`.NET` 运行时、VC++ 运行库等仍会列出来，但默认不作为一键更新的目标。
-- **只写自己的目录**：状态与日志写在 `~/.dsh/dsh-app-updater/`，不碰 profile 与宿主配置。
-
----
+其余行为（不猜静默参数、需要管理员时自动提权、安装后用「装前/装后/目标」三版本复核、
+不动系统组件、只写 `~/.dsh/dsh-app-updater/`）都是代码里的既定分支，改动时看实现即可。
 
 ## 依赖
 
