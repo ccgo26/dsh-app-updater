@@ -143,8 +143,20 @@ if (typeof tgz === "string" && tgz.trim().startsWith("[")) {
   fail("npm pack --dry-run 失败", typeof tgz === "string" ? tgz.slice(0, 200) : "命令不可用");
 }
 
-/* 资产名规则：README 与市场用 latest/download/dsh-app-updater.tgz，必须不带版本号 */
-if (/releases\/latest\/download\/dsh-app-updater\.tgz/.test(readFileSync(join(root, "README.md"), "utf8"))) {
+/* 资产名规则：README 与市场用 latest/download/dsh-app-updater.tgz，必须不带版本号。
+   文档可能被有意删除，所以先判存在再读 —— 无条件 readFileSync 会在那种情况下 ENOENT 崩掉。 */
+const readIfExists = (p) => {
+  try {
+    return readFileSync(join(root, p), "utf8");
+  } catch {
+    return null;
+  }
+};
+
+const readmeText = readIfExists("README.md");
+if (readmeText === null) {
+  console.log("  · README 不存在，跳过资产名链接检查");
+} else if (/releases\/latest\/download\/dsh-app-updater\.tgz/.test(readmeText)) {
   pass("README 用的是不带版本号的 latest/download 资产名");
 } else {
   fail("README 的下载链接不再指向 dsh-app-updater.tgz");
@@ -158,7 +170,8 @@ group("文档里的版本引用");
 const released = new Set([...changelog.matchAll(/^##? \[?([0-9]+\.[0-9]+\.[0-9]+)\]?/gm)].map((m) => m[1]));
 const badPins = [];
 for (const doc of ["README.md", "RELEASING.md"]) {
-  const text = readFileSync(join(root, doc), "utf8");
+  const text = readIfExists(doc);
+  if (text === null) continue;
   for (const m of text.matchAll(/dsh-app-updater@(<[^>]+>|[0-9]+\.[0-9]+\.[0-9]+)/g)) {
     if (m[1].startsWith("<")) continue;
     if (!released.has(m[1]) && m[1] !== pkg.version) badPins.push(`${doc}: dsh-app-updater@${m[1]}`);
