@@ -342,7 +342,7 @@ ok(pkg.exports["./cordis.patch.yml"] === "./cordis.patch.yml", "cordis.patch.yml
 ok(pkg.dsh.bundle.patch === "./cordis.patch.yml", "dsh.bundle.patch 指向 patch 文件");
 ok(pkg.dsh.client.platform === "web", "dsh.client.platform = web");
 
-const requiredInFiles = ["lib", "test", "cordis.patch.yml", "icon.svg", "README.md", "CONTRACT.md", "RELEASING.md"];
+const requiredInFiles = ["lib", "test", "cordis.patch.yml", "icon.svg", "README.md", "CONTRACT.md", "docs/RELEASING.md"];
 const missingFiles = requiredInFiles.filter((f) => !pkg.files.includes(f));
 ok(missingFiles.length === 0, "files 覆盖 lib/test 与三份契约文档", { missingFiles });
 
@@ -371,7 +371,7 @@ ok(!scripts.includes("test/harness.mjs"), "test/harness.mjs 不在 npm test 里�
 /* 文档里说的套数必须与 package.json 一致 —— 别再出现「文档写三套、实际五套」 */
 group("文档与套数");
 
-for (const doc of ["README.md", "RELEASING.md"]) {
+for (const doc of ["README.md", "docs/RELEASING.md"]) {
   const p = join(here, "..", doc);
   let text = "";
   try {

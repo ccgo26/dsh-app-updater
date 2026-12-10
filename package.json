@@ -22,7 +22,7 @@
     "CHANGELOG.md",
     "LICENSE",
     "CONTRACT.md",
-    "RELEASING.md"
+    "docs/RELEASING.md"
   ],
   "repository": {
     "type": "git",

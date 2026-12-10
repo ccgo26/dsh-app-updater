@@ -90,11 +90,14 @@ const defaults = (await import("../lib/state.js")).defaultSettings();
 
 const HAS_README = exists("README.md");
 const HAS_CONTRACT = exists("CONTRACT.md");
-const HAS_RELEASING = exists("RELEASING.md");
+/* RELEASING.md 可以放在根目录或 docs/（它已下沉到 docs/，因为它只服务发版任务，
+   不该占根目录与 agent 上下文）。两处都找，找到就用。 */
+const RELEASING_PATH = ["docs/RELEASING.md", "RELEASING.md"].find(exists) || "docs/RELEASING.md";
+const HAS_RELEASING = exists(RELEASING_PATH);
 
 const readme = HAS_README ? read("README.md") : "";
 const contract = HAS_CONTRACT ? read("CONTRACT.md") : "";
-const releasing = HAS_RELEASING ? read("RELEASING.md") : "";
+const releasing = HAS_RELEASING ? read(RELEASING_PATH) : "";
 
 /* ------------------------------------------------------------------ *
  * 1. README 接口表 == 真实注册的路由
@@ -238,7 +241,7 @@ const releasedVersions = new Set([...changelog.matchAll(/^##? \[?([0-9]+\.[0-9]+
 const badPins = [];
 for (const [file, text] of [
   ["README.md", readme],
-  ["RELEASING.md", releasing],
+  [RELEASING_PATH, releasing],
 ]) {
   for (const m of text.matchAll(/dsh-app-updater@(<[^>]+>|[0-9]+\.[0-9]+\.[0-9]+)/g)) {
     const v = m[1];
@@ -254,7 +257,7 @@ ok(badPins.length === 0, "文档里可复制的安装命令 pin 的版本都真�
  * ------------------------------------------------------------------ */
 group("文档引用的路径");
 
-const presentDocs = ["README.md", "CONTRACT.md", "RELEASING.md"].filter(exists);
+const presentDocs = ["README.md", "CONTRACT.md", RELEASING_PATH].filter(exists);
 const missingPaths = [];
 for (const doc of presentDocs) {
   for (const m of read(doc).matchAll(/`(lib\/[a-z-]+\.js|test\/[a-z-]+\.mjs|\.github\/workflows\/[a-z-]+\.yml)`/g)) {
@@ -322,9 +325,9 @@ group("文档体积预算");
  * 并在这里留一句为什么 —— 后者本身就是一次评审。
  */
 const DOC_BUDGET = {
-  "README.md": 34000,
+  "README.md": 31500,
   "CONTRACT.md": 16500,
-  "RELEASING.md": 10000,
+  [RELEASING_PATH]: 10000,
 };
 for (const [doc, limit] of Object.entries(DOC_BUDGET)) {
   if (!exists(doc)) {

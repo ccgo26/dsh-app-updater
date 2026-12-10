@@ -124,7 +124,7 @@ if (ciMode) {
 group("包内容");
 
 const files = pkg.files || [];
-for (const required of ["lib", "test", "cordis.patch.yml", "README.md", "CONTRACT.md", "RELEASING.md"]) {
+for (const required of ["lib", "test", "cordis.patch.yml", "README.md", "CONTRACT.md", "docs/RELEASING.md"]) {
   if (files.includes(required)) pass(`files 含 ${required}`);
   else fail(`files 缺 ${required}`);
 }
@@ -169,7 +169,7 @@ group("文档里的版本引用");
 
 const released = new Set([...changelog.matchAll(/^##? \[?([0-9]+\.[0-9]+\.[0-9]+)\]?/gm)].map((m) => m[1]));
 const badPins = [];
-for (const doc of ["README.md", "RELEASING.md"]) {
+for (const doc of ["README.md", "docs/RELEASING.md"]) {
   const text = readIfExists(doc);
   if (text === null) continue;
   for (const m of text.matchAll(/dsh-app-updater@(<[^>]+>|[0-9]+\.[0-9]+\.[0-9]+)/g)) {
