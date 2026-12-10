@@ -14,7 +14,11 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-process.env.DSH_HOME = process.env.DSH_HOME || join(here, "..", ".test-home");
+/* 测试必须用隔离的 DSH_HOME：绝不能继承调用者环境里的真实 ~/.dsh。
+   历史上这里是 `process.env.DSH_HOME || ...`，而本机 shell 恰好导出了 DSH_HOME=/Users/ccgo/.dsh，
+   于是测试读写的是**用户真实数据目录** —— 断言可能假绿，还会污染真实 state.json
+   （实测写进了测试专用的 checkUpdateTimeoutMs）。现在无条件指向仓库内的 .test-home。 */
+process.env.DSH_HOME = join(here, "..", ".test-home");
 process.env.DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK = "1";
 
 const { default: plugin } = await import("../lib/index.js");
@@ -427,7 +431,43 @@ ok(badKinds.length === 0, "item.kind 取值域 ⊆ {null, cask, app}（exe/msi/m
 /* (c) installerType 与 kind 是两个不同字段，别混 */
 ok(/installerType/.test(engineSource), "engine.js 里存在独立的 installerType 字段");
 
-group("测试入口");
+/* ------------------------------------------------------------------ *
+ * 9. 测试隔离：测试绝不能碰调用者的真实 DSH_HOME
+ * ------------------------------------------------------------------ */
+group("测试隔离");
+
+/**
+ * 真实事故：`process.env.DSH_HOME = process.env.DSH_HOME || <repo>/.test-home` 看着无害，
+ * 但本机 shell 恰好导出了 `DSH_HOME=/Users/ccgo/.dsh` —— 于是测试读写的是**用户真实数据目录**：
+ * 断言可能假绿，而且往真实 state.json 里写了测试专用的键（实测发生过）。
+ *
+ * 正确做法是**无条件**指向仓库内的隔离目录，不理会外部环境。
+ * 这里扫所有测试文件的源码，防止有人再写回 `||` 那种形式。
+ */
+const testFiles = ["unit.mjs", "render.mjs", "deny.mjs", "contract.mjs", "harness.mjs"];
+const offenders = [];
+for (const f of testFiles) {
+  const src = readFileSync(join(here, f), "utf8");
+  if (!/DSH_HOME/.test(src)) {
+    offenders.push({ file: f, why: "没有设置 DSH_HOME（会继承调用者环境）" });
+    continue;
+  }
+  /* 禁止任何形式的环境继承：只要 DSH_HOME 的赋值里出现 process.env.DSH_HOME 就违规 */
+  for (const line of src.split("\n")) {
+    if (/^\s*(?:\/\/|\*)/.test(line)) continue; // 注释
+    if (/process\.env\.DSH_HOME\s*=\s*process\.env\.DSH_HOME/.test(line)) {
+      offenders.push({ file: f, why: "用外部 DSH_HOME 兜底，会污染真实数据目录", line: line.trim() });
+    }
+  }
+}
+ok(offenders.length === 0, "所有测试都隔离 DSH_HOME，不继承调用者环境", offenders);
+
+/* 运行时再验一次：当前进程的 DSH_HOME 必须落在仓库内 */
+ok(
+  String(process.env.DSH_HOME).includes(".test-home"),
+  "本测试进程的 DSH_HOME 指向仓库内 .test-home",
+  { actual: process.env.DSH_HOME }
+);
 
 server.close();
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);

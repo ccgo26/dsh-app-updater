@@ -11,7 +11,11 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
-process.env.DSH_HOME = process.env.DSH_HOME || join(here, "..", ".test-home");
+/* 测试必须用隔离的 DSH_HOME：绝不能继承调用者环境里的真实 ~/.dsh。
+   历史上这里是 `process.env.DSH_HOME || ...`，而本机 shell 恰好导出了 DSH_HOME=/Users/ccgo/.dsh，
+   于是测试读写的是**用户真实数据目录** —— 断言可能假绿，还会污染真实 state.json
+   （实测写进了测试专用的 checkUpdateTimeoutMs）。现在无条件指向仓库内的 .test-home。 */
+process.env.DSH_HOME = join(here, "..", ".test-home");
 delete process.env.DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK;
 
 const indexModule = await import("../lib/index.js");

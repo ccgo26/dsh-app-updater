@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
+
+/* 同 unit.mjs：测试必须用隔离的 DSH_HOME，不继承调用者环境。 */
+process.env.DSH_HOME = join(here, "..", ".test-home");
 const src = readFileSync(join(here, "..", "lib", "client.js"), "utf8");
 
 let checks = 0;

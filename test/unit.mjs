@@ -12,6 +12,11 @@ import { tmpdir } from "node:os";
 import http from "node:http";
 import { basename, dirname, join } from "node:path";
 
+/* 测试必须用隔离的 DSH_HOME：绝不继承调用者环境里的真实 ~/.dsh。
+   否则本机 shell 导出的 DSH_HOME 会让测试读写用户真实数据目录（实测污染过 state.json）。 */
+const __here = dirname(fileURLToPath(import.meta.url));
+process.env.DSH_HOME = join(__here, "..", ".test-home");
+
 import {
   parseInstalledList,
   parseUpgradeList,
