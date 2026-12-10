@@ -105,8 +105,17 @@ State file: `%USERPROFILE%\.dsh\dsh-app-updater\state.json`
 | `useWingetDownload` | `true` | Windows: fetch the vendor's full installer with `winget download`; off goes straight to the fallback path. |
 | `useSelfUpdater` | `true` | Try the app's built-in updater first (Edge and friends); fall back to the vendor installer when it does not take effect. |
 
-Everything above is editable from the plugin's own settings panel inside the settings page.
-The panel also accepts API calls:
+Most of the above are toggles in the plugin's own settings panel (plus a text field for
+`downloadDir`). The numeric and platform-specific keys — `downloadThreads`,
+`useWingetDownload`, `useSelfUpdater` — have **no UI control** and are API-only:
+
+```bash
+curl -X POST -H "Content-Type: application/json" \
+  -d '{"confirm":true,"settings":{"downloadThreads":8}}' \
+  http://127.0.0.1:<port>/dsh-app-updater/settings
+```
+
+Example for a toggle as well (`dryRun`):
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \

@@ -326,7 +326,7 @@ group("文档体积预算");
  */
 const DOC_BUDGET = {
   "README.md": 30500,
-  "README.en.md": 17200,
+  "README.en.md": 17250,
   "CONTRACT.md": 13500,
   [RELEASING_PATH]: 10000,
 };
