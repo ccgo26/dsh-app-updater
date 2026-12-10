@@ -1,0 +1,361 @@
+/**
+ * 契约的可执行版本。
+ *
+ * 这份测试替代了 CONTRACT.md 里「路由清单 / 写接口闸门 / settings 键 / reason 枚举 /
+ * 轮询间隔 / 结果字段」这些**读代码就能知道**的散文。散文会过期，断言不会：
+ * 任何一处与 lib/ 不一致，这里直接红。
+ *
+ * 运行：node test/contract.mjs
+ */
+
+import http from "node:http";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+process.env.DSH_HOME = process.env.DSH_HOME || join(here, "..", ".test-home");
+process.env.DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK = "1";
+
+const { default: plugin } = await import("../lib/index.js");
+const { defaultSettings, settingAppliesTo } = await import("../lib/state.js");
+const { PACKAGE_NAME } = await import("../lib/plugin-version.js");
+
+let checks = 0;
+let failures = 0;
+function ok(cond, label, extra) {
+  checks += 1;
+  if (cond) console.log(`  ✓ ${label}`);
+  else {
+    failures += 1;
+    console.log(`  ✗ ${label}${extra === undefined ? "" : ` — ${JSON.stringify(extra)}`}`);
+  }
+}
+function group(name) {
+  console.log(`\n${name}`);
+}
+
+/** 起一个假宿主，拿回真实注册的路由表。 */
+function mount() {
+  const routes = [];
+  const webServer = {
+    register(spec) {
+      routes.push(spec);
+      return () => {};
+    },
+  };
+  const ctx = {
+    effect(fn) {
+      const dispose = fn();
+      return () => {
+        if (typeof dispose === "function") dispose();
+      };
+    },
+    inject(deps, fn) {
+      fn({ webServer });
+    },
+  };
+  plugin.apply(ctx);
+  return routes;
+}
+
+const routes = mount();
+const paths = routes.map((r) => r.path).sort();
+
+/* ------------------------------------------------------------------ *
+ * 1. 路由清单：单一事实来源
+ * ------------------------------------------------------------------ */
+group("路由清单（宿主真实注册的路径）");
+
+/**
+ * 这份清单是**契约本身**，不是文档的转述。加路由必须同时加到这里 ——
+ * 这样「文档漏写一条路由」和「路由写错前缀」都会在 CI 里变成红。
+ */
+const EXPECTED_ROUTES = [
+  "/dsh-app-updater/apps.json",
+  "/dsh-app-updater/cancel",
+  "/dsh-app-updater/check-update",
+  "/dsh-app-updater/health.json",
+  "/dsh-app-updater/open-downloads",
+  "/dsh-app-updater/scan",
+  "/dsh-app-updater/self-update",
+  "/dsh-app-updater/settings",
+  "/dsh-app-updater/state.json",
+  "/dsh-app-updater/update",
+];
+
+ok(paths.length === EXPECTED_ROUTES.length, `路由条数 ${paths.length}`, { actual: paths });
+ok(
+  JSON.stringify(paths) === JSON.stringify(EXPECTED_ROUTES),
+  "路由集合与契约常量逐字相同",
+  { missing: EXPECTED_ROUTES.filter((p) => !paths.includes(p)), extra: paths.filter((p) => !EXPECTED_ROUTES.includes(p)) }
+);
+ok(
+  routes.every((r) => r.kind === "exact"),
+  "所有路由 kind=exact（前缀匹配会让 /state.json.bak 之类误命中）"
+);
+ok(
+  routes.every((r) => typeof r.handler === "function"),
+  "所有路由都挂了 handler"
+);
+ok(
+  routes.every((r) => r.auth === "anonymous" || r.auth === "required"),
+  "auth 只有 required / anonymous 两个取值"
+);
+
+/* ------------------------------------------------------------------ *
+ * 2. 写接口闸门：method / confirm / csrfToken
+ * ------------------------------------------------------------------ */
+group("写接口闸门");
+
+const WRITE_PATHS = [
+  "/dsh-app-updater/scan",
+  "/dsh-app-updater/update",
+  "/dsh-app-updater/cancel",
+  "/dsh-app-updater/settings",
+  "/dsh-app-updater/open-downloads",
+  "/dsh-app-updater/self-update",
+];
+const READ_PATHS = paths.filter((p) => !WRITE_PATHS.includes(p));
+
+ok(
+  READ_PATHS.length === 4 && WRITE_PATHS.length === 6,
+  "读写路由划分：4 读 / 6 写",
+  { read: READ_PATHS, write: WRITE_PATHS }
+);
+
+/** 起一个带真实 HTTP 的服务，逐条打请求。 */
+function serve(routeList) {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const route = routeList.find((r) => r.path === url.pathname);
+    if (!route) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "no route" }));
+      return;
+    }
+    Promise.resolve(route.handler(req, res)).catch((err) => {
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));
+    });
+  });
+  return server;
+}
+
+const server = serve(routes);
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+const stateRes = await (await fetch(base + "/dsh-app-updater/state.json")).json();
+const csrfToken = stateRes.csrfToken;
+ok(typeof csrfToken === "string" && csrfToken.length > 0, "state.json 下发 csrfToken（写接口的前置条件）");
+
+for (const p of WRITE_PATHS) {
+  const short = p.replace("/dsh-app-updater", "");
+  const get = await fetch(base + p, { method: "GET" });
+  ok(get.status === 405, `${short} 用 GET → 405（method 校验在 handler 里，不靠宿主分发）`);
+
+  const noConfirm = await fetch(base + p, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ csrfToken }),
+  });
+  ok([400, 403].includes(noConfirm.status), `${short} 缺 confirm:true → ${noConfirm.status}`);
+
+  const noCsrf = await fetch(base + p, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  });
+  ok(noCsrf.status === 403, `${short} 缺 csrfToken → 403`);
+}
+
+/* 唯一一条「带全闸门应当被接受」的路由：只读语义的 settings 不写盘风险最低 */
+const accepted = await fetch(base + "/dsh-app-updater/settings", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ confirm: true, csrfToken, settings: {} }),
+});
+ok(accepted.status === 200, "confirm + csrfToken 齐备 → 200（闸门不是无条件拒绝）", accepted.status);
+
+/* ------------------------------------------------------------------ *
+ * 3. settings：默认值 + 平台裁剪
+ * ------------------------------------------------------------------ */
+group("settings 契约");
+
+const defaults = defaultSettings();
+const DEFAULT_KEYS = Object.keys(defaults).sort();
+
+/**
+ * 白名单也是契约：/settings 只接受这些键，新增设置项必须在这里显式登记，
+ * 否则用户无法把它关掉（历史上 useSelfUpdater 就漏过）。
+ */
+const EXPECTED_SETTING_KEYS = [
+  "autoElevate",
+  "checkOfficialSources",
+  "downloadDir",
+  "downloadThreads",
+  "dryRun",
+  "hashFallbackUpgrade",
+  "includeRegistryOnly",
+  "includeStoreApps",
+  "includeUnmanagedApps",
+  "keepInstallers",
+  "matchSystemArch",
+  "useMas",
+  "useMultiThreadDownload",
+  "useSelfUpdater",
+  "useWingetDownload",
+].sort();
+
+ok(
+  JSON.stringify(DEFAULT_KEYS) === JSON.stringify(EXPECTED_SETTING_KEYS),
+  "defaultSettings() 键集合与契约常量逐字相同",
+  { missing: EXPECTED_SETTING_KEYS.filter((k) => !DEFAULT_KEYS.includes(k)), extra: DEFAULT_KEYS.filter((k) => !EXPECTED_SETTING_KEYS.includes(k)) }
+);
+
+const normalized = await (await fetch(base + "/dsh-app-updater/settings", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ confirm: true, csrfToken, settings: { ...defaults } }),
+})).json();
+ok(normalized.ok === true, "全量 settings 往返成功");
+
+const unknown = await (await fetch(base + "/dsh-app-updater/settings", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ confirm: true, csrfToken, settings: { notARealKey: 1 } }),
+})).json();
+ok(
+  unknown.ok === false || Object.keys(unknown.settings || {}).every((k) => k !== "notARealKey"),
+  "未知键被拒绝或被裁剪（不会静默写进 state.json）",
+  unknown
+);
+
+/* 平台专属键：在不属于它的平台上必须不落盘 */
+const PLATFORM_ONLY = {
+  autoElevate: "windows",
+  hashFallbackUpgrade: "windows",
+  includeRegistryOnly: "windows",
+  includeUnmanagedApps: "macos",
+  checkOfficialSources: "macos",
+  useMas: "macos",
+};
+for (const [key, family] of Object.entries(PLATFORM_ONLY)) {
+  ok(settingAppliesTo(key, family) === true, `${key} 在 ${family} 上生效`);
+  const other = family === "windows" ? "macos" : "windows";
+  ok(settingAppliesTo(key, other) === false, `${key} 在 ${other} 上不生效（不落盘）`);
+}
+ok(settingAppliesTo("includeStoreApps", "windows") === true && settingAppliesTo("includeStoreApps", "macos") === true, "includeStoreApps 两个平台通用");
+ok(settingAppliesTo("dryRun", "windows") === true && settingAppliesTo("dryRun", "macos") === true, "dryRun 两个平台通用");
+
+/* ------------------------------------------------------------------ *
+ * 4. reason 枚举：文档里逐条解释的那些字符串
+ * ------------------------------------------------------------------ */
+group("reason 枚举");
+
+/**
+ * `reason` 是**下发到前端的 API 契约**：客户端按字符串查 REASON_TEXT 渲染文案。
+ * 所以真正的枚举就是 REASON_TEXT 的键表 —— 从这里反推，而不是手抄一份到文档里
+ * （手抄的那份已经与代码漂移过：漏了 up-to-date / store-current）。
+ */
+const clientForReasons = readFileSync(join(here, "..", "lib", "client.js"), "utf8");
+const reasonTextBlock = clientForReasons.match(/const REASON_TEXT = \{([\s\S]*?)\n    \};/);
+ok(Boolean(reasonTextBlock), "client.js 里能找到 REASON_TEXT 字典");
+
+const REASON_TEXT_KEYS = [...(reasonTextBlock ? reasonTextBlock[1] : "").matchAll(/^\s*"?([a-z][a-z-]*)"?\s*:/gm)]
+  .map((m) => m[1])
+  .sort();
+
+ok(REASON_TEXT_KEYS.length >= 10, `REASON_TEXT 至少覆盖 10 个 reason（实际 ${REASON_TEXT_KEYS.length}）`, REASON_TEXT_KEYS);
+
+/** 服务端真正会写进 `items[].reason` 的取值，只扫赋值点，不扫日志文案。 */
+const assignmentSource = ["engine.js", "macos.js", "source-failures.js"]
+  .map((f) => readFileSync(join(here, "..", "lib", f), "utf8"))
+  .join("\n");
+
+/**
+ * `reason` 这个字段名在 lib/ 里被复用，扫赋值点要跳过三种噪声：
+ *   - 复核结论的 `{verdict, reason}`（散文，不外泄给客户端）→ 跳过带 verdict 的行
+ *   - JSDoc 的 `@returns {… reason: string}`
+ *   - 同一行里 `typeof v === "object"` / `source === "registry"` 这类比较字面量
+ */
+const SOURCE_VALUES = new Set(
+  [...assignmentSource.matchAll(/\bsource\s*[:=]\s*"([a-z-]+)"/g)].map((m) => m[1])
+);
+
+const assignedReasons = new Set();
+for (const line of assignmentSource.split("\n")) {
+  if (!/\breason\s*[:=]/.test(line)) continue;
+  if (/\bverdict\b|@returns|@param|typeof/.test(line)) continue;
+  /* 只取真正的赋值字面量：reason: "x" 或 reason = "x"，且不是 === 比较 */
+  for (const m of line.matchAll(/\breason\s*[:=]\s*"([a-z][a-z-]*)"/g)) {
+    if (!SOURCE_VALUES.has(m[1])) assignedReasons.add(m[1]);
+  }
+  /* 三元赋值：reason = cond ? "a" : "b" —— 只取 ? 之后的字面量，
+     条件里可能就有 `app.source === "registry"` 这种比较。 */
+  const q = line.indexOf("?");
+  if (q !== -1 && /\breason\s*=/.test(line.slice(0, q))) {
+    for (const m of line.slice(q).matchAll(/"([a-z][a-z-]*)"/g)) {
+      if (!SOURCE_VALUES.has(m[1])) assignedReasons.add(m[1]);
+    }
+  }
+}
+
+const unrenderable = [...assignedReasons].filter((r) => !REASON_TEXT_KEYS.includes(r) && r !== "up-to-date");
+ok(
+  unrenderable.length === 0,
+  "服务端赋值的每个 reason 都有对应文案（否则界面上是一条没有说明的行）",
+  { unrenderable, assignedReasons: [...assignedReasons].sort() }
+);
+
+/** 僵尸枚举：REASON_TEXT 有文案，但代码里永远产生不出来 —— 只允许 pinned（预留）。 */
+const ALLOWED_DORMANT = ["pinned"];
+const dormant = REASON_TEXT_KEYS.filter((r) => !assignedReasons.has(r) && !ALLOWED_DORMANT.includes(r));
+ok(dormant.length === 0, "REASON_TEXT 里没有僵尸键（预留项必须显式登记在 ALLOWED_DORMANT）", { dormant });
+
+/* ------------------------------------------------------------------ *
+ * 5. 轮询间隔：文档写错过的数字
+ * ------------------------------------------------------------------ */
+group("客户端轮询间隔");
+
+const clientSource = readFileSync(join(here, "..", "lib", "client.js"), "utf8");
+const busy = clientSource.match(/POLL_BUSY_MS\s*=\s*(\d+)/);
+const idle = clientSource.match(/POLL_IDLE_MS\s*=\s*(\d+)/);
+ok(busy && busy[1] === "900", "忙时轮询 900ms", busy && busy[1]);
+ok(idle && idle[1] === "5000", "空闲轮询 5000ms", idle && idle[1]);
+
+/* ------------------------------------------------------------------ *
+ * 6. 包元数据：安装/自更新命令依赖的字段
+ * ------------------------------------------------------------------ */
+group("包元数据");
+
+const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"));
+ok(pkg.main === "./lib/index.js", "main 指向宿主半身");
+ok(pkg.exports["."] === "./lib/index.js", "exports['.'] 指向宿主半身");
+ok(pkg.exports["./client"] === "./lib/client.js", "exports['./client'] 指向浏览器半身");
+ok(pkg.exports["./cordis.patch.yml"] === "./cordis.patch.yml", "cordis.patch.yml 可被宿主解析");
+ok(pkg.dsh.bundle.patch === "./cordis.patch.yml", "dsh.bundle.patch 指向 patch 文件");
+ok(pkg.dsh.client.platform === "web", "dsh.client.platform = web");
+
+const requiredInFiles = ["lib", "test", "cordis.patch.yml", "icon.svg", "README.md", "CONTRACT.md", "RELEASING.md"];
+const missingFiles = requiredInFiles.filter((f) => !pkg.files.includes(f));
+ok(missingFiles.length === 0, "files 覆盖 lib/test 与三份契约文档", { missingFiles });
+
+ok(PACKAGE_NAME === pkg.name, "plugin-version 的 PACKAGE_NAME 与 package.json 一致");
+ok(pkg.repository.url.includes(pkg.name), "repository.url 与包名一致（市场 sourceUrl 依赖它）");
+
+/* ------------------------------------------------------------------ *
+ * 7. 测试入口：npm test 必须真的跑全部三套
+ * ------------------------------------------------------------------ */
+group("测试入口");
+
+const scripts = pkg.scripts.test;
+for (const suite of ["test/unit.mjs", "test/render.mjs", "test/deny.mjs"]) {
+  ok(scripts.includes(suite), `npm test 包含 ${suite}`);
+}
+ok(!scripts.includes("test/harness.mjs"), "test/harness.mjs 不在 npm test 里（无断言，不计分）");
+
+server.close();
+console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);
+process.exit(failures === 0 ? 0 : 1);

@@ -2,32 +2,24 @@
 
 插件 id：`dsh-app-updater`　显示名：应用更新（App Updater）
 
+> **这份文档只写机器判不了的东西**：为什么这样设计、哪些语义不能从代码读出来。
+> 凡是「有哪些路由 / 哪些设置键 / 哪些 reason 值 / 谁的默认值是什么 / 轮询多少毫秒」
+> 这类关于代码的事实，一律由 `test/contract.mjs` 与 `test/docs.mjs` 断言，
+> 文档不再复述 —— 复述必然漂移（已经漂过：reason 枚举漏了 `store-current` 与
+> `store-needs-sudo`，README 路由表漏了两条路由）。
+>
+> 想知道当前有哪些路由，跑 `node test/contract.mjs` 看输出，或读 `lib/index.js`。
+> 改代码不改这里不会出事；改**语义**不更新这里，评审会问。
+
 ## 文件布局
 
-```
-dsh-app-updater/
-├─ package.json          # main: ./lib/index.js, exports ./client, dsh.bundle.patch, dsh.client
-├─ cordis.patch.yml      # insert 行：id=dsh-app-updater, name=dsh-app-updater
-├─ lib/
-│  ├─ index.js           # 宿主半身：cordis 插件，注册 /dsh-app-updater/* 路由
-│  ├─ platform.js        # 运行环境识别：Windows / macOS、版本、CPU 架构、引擎选择
-│  ├─ engine.js          # 扫描 / 下载 / 安装编排（Windows=winget / macOS=Homebrew）
-│  ├─ winget.js          # winget 定位、调用、表格解析
-│  ├─ registry.js        # 注册表 Uninstall 键枚举（覆盖 winget 未收录的应用）
-│  ├─ version.js         # 版本比较（Windows 风格 1.2.3.4 + 字母后缀）
-│  ├─ elevate.js         # Windows UAC 提权执行（临时文件 IPC + 进程树取消）
-│  ├─ proc.js            # 子进程底座（UTF-8 / 超时 / AbortSignal / shell:false）
-│  ├─ macos.js           # macOS 数据层：.app 枚举 / cask 目录竞速 / 列表组装
-│  ├─ appcast.js         # 非 Homebrew 应用官网更新源（Sparkle / Electron，只读）
-│  ├─ state.js           # 持久化状态（~/.dsh/dsh-app-updater/state.json）
-│  └─ client.js          # 浏览器半身：设置页 UI
-└─ README.md
-```
+模块职责的单一来源是 `README.md` 的「文件」表，由 `test/docs.mjs` 校验它与 `lib/` 逐字一致。
+这里只留一句：宿主半身是 `lib/index.js`（`package.json` 的 `main` / `exports`），
+浏览器半身是 `lib/client.js`（`exports["./client"]`），挂载走 `cordis.patch.yml`。
 
 ## 运行环境与引擎
 
-- `platform.js` 输出 `env`：`{ platform, family: windows|macos|other, osName, osVersion, osBuild, arch: arm64|x64|x86, archLabel, wingetArch, cpuModel, cpuCount }`。
-- 引擎：Windows → `winget`；macOS → `homebrew`；其它 → `none`（扫描/更新接口返回 400）。
+- 引擎选择：Windows → `winget`；macOS → `homebrew`；其它 → `none`（扫描/更新接口返回 400）。
 - 架构匹配：`settings.matchSystemArch !== false` 时，Windows 侧把 `env.wingetArch` 传给
   `winget download/upgrade --architecture`；清单缺该架构时自动退回自动匹配并写日志。
   macOS 侧由 Homebrew 决定 cask 架构。
@@ -35,32 +27,35 @@ dsh-app-updater/
   安装类命令（安装包本体、`winget upgrade` 兜底）交给 `Start-Process -Verb RunAs` 的提权副本
   执行，退出码与输出写进临时文件后读回；`cancelled` 表示 UAC 被取消（1223）。
   读类命令（`winget list` / `upgrade --include-unknown` / `--version`）不提权。
-- 复核：安装后必须用「安装前版本 / 安装后版本 / 目标版本」判断是否真的生效，退出码 0 不算成功
-  （机器级安装包在未提权时会静默退出 0 却什么都没装）。`update.results[].installOk` 记录
-  安装器自身是否报成功，`verified` 记录复核时读到的版本。
-- 自带更新服务：Edge 的 winget 目录条目是企业版 MSI，与本机消费版安装技术不匹配
-  （`0x8A15008E`），改走 `MicrosoftEdgeUpdate.exe /ua`，再由复核轮询确认版本就位。
+- **复核为什么必须存在**：安装后必须用「安装前版本 / 安装后版本 / 目标版本」判断是否真的生效，
+  退出码 0 不算成功 —— 机器级安装包在未提权时会**静默退出 0 却什么都没装**。
+  `update.results[].installOk` 记录安装器自身是否报成功，`verified` 记录复核时读到的版本。
+  这两个字段分开，是因为「安装器说成功」和「真的生效」是两件独立的事，合并了就没法排障。
+- **Edge 为什么要特殊路径**：winget 目录里的 `Microsoft.Edge` 是企业版 MSI，与本机消费版
+  安装技术不匹配（`0x8A15008E`），winget 会直接拒绝。所以改走 `MicrosoftEdgeUpdate.exe /ua`，
+  再由复核轮询确认版本就位。
 
 ## 宿主 HTTP 路由
 
-全部 `kind: "exact"`，前缀 `/dsh-app-updater/`。路由以 `auth: "required"` 注册（兼容模式开启时
-降级为 `"anonymous"`，由插件自己的闸门逐条判定）。
+路由清单、method、`kind: "exact"`、写接口的 `confirm` / `csrfToken` 闸门与各错误码，
+全部由 `test/contract.mjs` 与 `test/deny.mjs` 断言。这里只留三条**从代码读不出的判断**：
 
-**准入以宿主为准，不再重复认证**（1.4.5 起）：宿主在分发到 handler 之前已经跑过
-`webserver/authorize`（Host/Origin 围栏 + 浏览器会话 / API 认证），认证通过时把 `peer`
-作为 handler 的第三个参数交进来。拿到 `peer` 即视为已认证，插件**不再**自己调
-`admit()` —— 那次重复调用在真实宿主里会抛异常，表现为界面「无法连接宿主：HTTP 500」。
-只有在没拿到 `peer` 的兜底场景（旧宿主 / 宿主未跑 auth）下，才用规范化后的请求对象
-（`toTrustRequest`：`url` 为 `URL` 实例、补齐 `method` / `transport`）调一次 `admit()`，
-按其结论处理：`401`（未认证）/ `403`（不可信来源）/ `409`（连接被占用）/
-`503`（准入服务自身异常，再把原因摘要挂到 `X-DSH-Admission-Detail` 头）；被拒响应带
-`X-DSH-Admission: denied`。写操作再要求 `confirm: true`。
+**① 准入以宿主为准，不要重复认证**（1.4.5 的教训）：宿主在分发到 handler 之前已经跑过
+`webserver/authorize`，认证通过时把 `peer` 作为第三个参数交进来。拿到 `peer` 即视为已认证，
+插件**不要**再自己调一次 `admit()` —— 那次重复调用在真实宿主里会抛异常，用户看到的是
+「无法连接宿主：HTTP 500」，而根因跟连接毫无关系。只有在**没拿到 `peer`** 的兜底场景
+（旧宿主 / 宿主没跑 auth）才走一次规范化后的 `admit()` 自查。
 
-**默认拒绝**（1.3.1 起）：宿主没有 `connection` 服务时不再「仅凭回环地址放行」，而是 `403`。
-只有用户显式开启兼容模式（插件配置 `allowLegacyLoopback: true` 或环境变量
-`DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK=1`）时，回环请求才放行，并带
-`X-DSH-Admission: loopback-legacy-optin` 与 `X-DSH-Admission-Warning`（见 `lib/index.js` 的
-`admissionGate` / `toTrustRequest` / `resolveLegacyLoopbackOptIn`）。
+**② 默认拒绝，兼容模式必须显式开启**：宿主没有 `connection` 服务时，不能因为
+「请求来自回环地址」就放行 —— 任何本机进程都能从回环发起请求，那等于没有准入。
+必须由用户显式开启兼容模式（`allowLegacyLoopback: true` 或
+`DSH_APP_UPDATER_ALLOW_LEGACY_LOOPBACK=1`），并在响应头里标明走的是这条降级路径
+（`X-DSH-Admission: loopback-legacy-optin` + `X-DSH-Admission-Warning`），
+让排障时一眼看出「当前没有真准入」。
+
+**③ 写操作要有两道闸，不是一道**：`confirm: true` 防误触，`csrfToken` 防跨站。
+只留 `confirm` 没用 —— 兼容模式下无凭据的跨站脚本照样能带上 `confirm: true`
+驱动「下载 + 提权静默安装」。
 
 ### GET /dsh-app-updater/state.json
 
@@ -104,7 +99,7 @@ dsh-app-updater/
   "installLocation": "C:\\Program Files\\Google\\Chrome\\Application",
   "hasUpdate": true,
   "updateSupported": true,          // 本插件能否驱动更新
-  "reason": null,                   // null | "not-in-catalog" | "not-managed" | "unknown-version" | "pinned" | "store-managed" | "system-component" | "arch-mismatch" | "app-missing" | "source-unavailable"(1.4.1)
+  "reason": null,                   // null | "not-in-catalog" | "not-managed" | "unknown-version" | "pinned" | "store-managed" | "store-needs-sudo" | "store-current" | "system-component" | "arch-mismatch" | "app-missing" | "source-unavailable"
   // 1.4.1：reason="source-unavailable" 的行额外带（上次更新时官网下载源返回 403）：
   "latestNewer": true,             // 让它落进「需手动」分段并被「未收录」排除
   "latestVersion": "4.47.0.5146",
@@ -223,19 +218,15 @@ body `{ "confirm": true, "csrfToken": "<...>", "settings": { ... } }` → `{ "ok
 
 ## 客户端要求
 
-- `window.__ModuleLoader__.load({ id: "dsh-app-updater", factory: (require) => { ... } })`
-- `exports.inject = ["slots", "locale"]`
-- 注册 `settings.section`：`{ name: "settings.section", id: "dsh-app-updater", order: 42, label: () => "应用更新" }`
-- 只用 `require("react")`；不引入其它运行时依赖
-- 页面：顶部工具条（刷新检测 / 全部更新 / 取消 / 打开下载目录）+ 统计条 + 可筛选可多选的表格 + 更新结果面板 + 底部日志 + **最下方版本信息区（1.4.0）**
-- 版本信息区：显示 `pluginInfo.version` 与 `pluginInfo.updatedAt`；单按钮状态机
-  `检查更新 → 检查中… → 立即更新 / 已是最新 / 重试 → 更新中… → 检查更新`。
-  `hasUpdate` 只在「检查成功且远端版本严格更旧」时为真，是「立即更新」出现的唯一条件；
-  进行中禁用按钮并阻止重复请求；失败给提示并允许重试；更新完成 / 重新检查无新版后清回初值。
-- 表格列：勾选 / 应用名 / 已装版本 / 可升级到 / 状态 / 操作（「来源」是状态单元格里的徽章，不是独立列）
-- 所有请求带 `cache: "no-store"`；轮询 state.json（扫描/更新中 **900ms**，空闲 **5000ms**）
-  （旧文档写 800ms/4s，与 `lib/client.js:20-21` 不符）
-- **写操作闸门**：宿主对写路由显式校验 `method === "POST"`（否则 405），并在 `confirm:true`
-  之外要求 `csrfToken`（由 `GET /state.json` 下发、不落盘，兼容模式下尤其重要）
-- 结果面板渲染 `installOk` / `verified` / `hash` / `durationMs` / `selfUpdater` / `dryRun` /
-  `unverifiable`；`unverifiable`（读不到已装版本）单列为「已安装·未复核」状态
+`exports.inject = ["slots", "locale"]`，注册 `settings.section`（`order: 42`），
+只用 `require("react")`、不引其它运行时依赖 —— 这几条由 `test/render.mjs` 的渲染自测覆盖。
+
+以下几件事**测不出来的判断**，改界面时必须守住：
+
+- **版本信息区是单按钮状态机**：`检查更新 → 检查中… → 立即更新 / 已是最新 / 重试 → 更新中… → 检查更新`。
+  `hasUpdate` 只在「检查成功且远端版本严格更旧」时为真，是「立即更新」出现的唯一条件。
+  进行中必须禁用按钮并阻止重复请求 —— 否则一次卡顿会打出两次 `dsh plugin add`。
+- **`installOk` 与 `verified` 必须分开展示**：前者是安装器自己说的，后者是复核读到的。
+  把两者合并成「成功/失败」就再也看不出「安装器报成功但没生效」这个最常见的真实故障。
+  `unverifiable`（读不到已装版本）必须单列为「已安装·未复核」，不能算成功也不能算失败。
+- **来源是状态单元格里的徽章，不是独立列**：多一列会把表格挤到放不下应用名。

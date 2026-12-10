@@ -114,55 +114,22 @@ gh release view v<version> --json assets --jq '.assets[].name' \
 文件名是按字面取的——一旦资产名带版本号，下一次发版这个链接就会 404。
 如果确实想让文件名带版本号，就把链接改成钉住 tag 的形式（`releases/download/v1.0.0/…`）。
 
-## 4.5 发版检查清单（照着勾）
+## 4.5 发版检查清单
 
-**用 CI 发版（推荐）时，只有 ①②③ 是你要做的**，剩下 CI 全包：
-
-```bash
-# ① 同步与推送
-git pull --rebase origin main
-git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" \
-  && echo "✓ HEAD 已在远端" || echo "✗ 先 git push"
-
-# ② 三套测试必须全绿
-npm test
-
-# ③ 版本一致：package.json / CHANGELOG 顶部 / 即将打的 tag
-grep '"version"' package.json
-grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md
-
-# ④ 打 tag 并推送 → CI 自动测试、建 Release、发 npm
-git tag v<version> && git push origin v<version>
-```
-
-手动发版（CI 不可用）时，在上面基础上补：
+不要照着敲命令，跑一个脚本：
 
 ```bash
-# ⑤ 手动发布 npm（需要 Bypass 2FA 的 GAT，见 3.2）
-npm publish --access public
-
-# ⑥ 资产名断言（防止人肉 mv 漏做）
-#    gh release view ... | grep -qx 'dsh-app-updater.tgz'（见 4 节）
-
-# ⑦ 改名 / 回退后核对各市场 sourceUrl 仍指向当前仓库（1.3.6 / 1.3.7 的教训）
-
-# ⑧ 发布后核对 gitHead 指向的提交真实存在于 GitHub
-curl -s https://registry.npmjs.org/dsh-app-updater/<version> \
-  | python3 -c "import json,sys;d=json.load(sys.stdin);print('gitHead:',d['gitHead'])"
-# 拿上面打印的 sha 去 GitHub 查，必须 200（422/404 说明没推）
+npm run release:check        # 只读检查；非 0 就说明现在不能发
+npm run release:check:tag    # 打 tag 前用：额外要求 HEAD == origin/main
 ```
 
-> **gitHead 必须是 GitHub 上真实存在的提交。** 1.5.3 踩过：用 GitHub API 的
-> `POST /git/commits` 重建提交时，服务端会用**它自己的**作者信息与当前时间，
-> 生成的 SHA 与本地不同（1.5.3 时就变成 `d574e32` vs 本地 `6b3849e`），
-> 于是 npm 的 `gitHead` 指向一个 GitHub 上 404 的提交。
-> 走 API 推送后记得**再用 `git push` 把本地提交推上去**，让 main 指向真实 SHA。
+它覆盖了原来那张手抄清单的每一条：版本三处一致（`package.json` / `CHANGELOG` 顶部 / 待打的
+tag 本身由 CI 比对）、五套测试全绿、工作区干净、HEAD 已在远端、`npm pack` 产出正常、
+资产名不带版本号、文档里 pin 的版本真实存在。
 
-> **别只看 npm view 就以为没发出去**：国内默认 registry 常是
-> `registry.npmmirror.com`，镜像有缓存延迟，刚发布时它仍显示旧版本。
-> 核对用官方源：`npm view dsh-app-updater version --registry=https://registry.npmjs.org`。
-
----
+**为什么从文档搬进脚本**：手抄清单的失败模式是「漏抄一步」和「清单本身过期」——
+两者都不会出声。脚本的失败模式是「红」，会被看见。CI 的 `release.yml` 复用同一份判据
+（`--ci` 模式跳过测试与工作区，因为流水线里这两项另有保障）。
 
 ## 5. 市场收录怎么更新
 

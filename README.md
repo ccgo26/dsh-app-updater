@@ -14,7 +14,7 @@ dsh plugin --profile web add dsh-app-updater
 ```
 
 > 刚发布的新版本可能被 pnpm 的 `minimumReleaseAge` 策略暂缓一段时间；想立刻装到指定版本就显式写版本号：
-> `dsh plugin --profile web add dsh-app-updater@1.2.0`（细节见 [RELEASING.md](RELEASING.md)）。
+> `dsh plugin --profile web add dsh-app-updater@<version>`（细节见 [RELEASING.md](RELEASING.md)）。
 
 不想走 npm，也可以用源码或发行包：
 
@@ -267,12 +267,17 @@ brew install --cask --force <token>
 | `includeRegistryOnly` | `true` | Windows：是否用注册表补齐 winget 未收录的应用（只展示，不能更新）。 |
 | `includeUnmanagedApps` | `true` | macOS：是否把非 Homebrew 管理（拖 DMG / 手动装）的应用也列出来（只展示，不能更新）。 |
 | `checkOfficialSources` | `true` | macOS：是否读取非 Homebrew 应用**自带的**更新源（Sparkle appcast / Electron 更新清单）来判断官网有没有新版。只读；关闭后这些应用一律显示「不可判断」。 |
+| `useMas` | `true` | macOS：用 `mas` 比较并更新 App Store 应用。关闭后 App Store 应用退回「只列出、不比较版本」。 |
 | `downloadDir` | 空 | 自定义安装包下载目录；空 = `%USERPROFILE%\Downloads\DSH App Updater`（macOS 为 `~/Downloads/DSH App Updater`）。 |
 | `keepInstallers` | `true` | 更新后保留安装包；`false` 则在安装完成后删掉该应用刚下载的包。 |
+| `useWingetDownload` | `true` | Windows：用 `winget download` 取发布方官网全量包；关闭则直接走兜底通道。 |
 | `hashFallbackUpgrade` | `true` | 下载失败时退回 `winget upgrade` 兜底。 |
 | `dryRun` | `false` | **演练模式**：只下载官网全量安装包、不执行安装。用来先看会装什么。 |
 | `matchSystemArch` | `true` | 按识别到的系统与芯片架构挑选安装包（Windows 传 `--architecture`；macOS 由 Homebrew 决定）。 |
+| `downloadThreads` | `16` | 分段下载的连接数（国内 CDN 多按连接限速）。 |
+| `useMultiThreadDownload` | `true` | Windows：多线程分段下载总开关；关掉退回 `winget download` 的单/双连接行为。 |
 | `autoElevate` | `true` | **自动提权安装**：需要管理员的安装包（MSI、写入 `Program Files`）改由管理员上下文执行；UAC 开启时每次安装会弹一次确认。 |
+| `useSelfUpdater` | `true` | 先试应用自带的更新服务（Edge 等），没生效再退回官网全量安装包。 |
 
 用 API 改设置（等价于设置面板，适合脚本化）：
 
@@ -398,11 +403,17 @@ curl -X POST -H "Content-Type: application/json" \
 | GET | `/dsh-app-updater/state.json` | 当前状态、应用清单、日志、设置 |
 | GET | `/dsh-app-updater/apps.json` | 只取应用清单与统计 |
 | GET | `/dsh-app-updater/health.json` | 自检：版本、运行环境、引擎与能力、路由数、数据目录 |
+| GET | `/dsh-app-updater/check-update` | 查 npm 上插件自身有没有新版（只读） |
 | POST | `/dsh-app-updater/scan` | `{confirm:true, force:true}` 开始扫描 |
 | POST | `/dsh-app-updater/update` | `{confirm:true, ids:[...]}` 开始更新队列 |
-| POST | `/dsh-app-updater/cancel` | `{confirm:true}` 取消未开始项 |
+| POST | `/dsh-app-updater/cancel` | `{confirm:true, target:"scan"\|"update"\|"all"}` 取消未开始项 |
 | POST | `/dsh-app-updater/settings` | `{confirm:true, settings:{...}}` |
 | POST | `/dsh-app-updater/open-downloads` | `{confirm:true}` 打开下载目录 |
+| POST | `/dsh-app-updater/self-update` | `{confirm:true, target:"<版本>"}` 把插件自身升到指定版本 |
+
+> 写接口（`POST` 那六条）除 `confirm:true` 外还必须带 `GET /state.json` 下发的 `csrfToken`，
+> 且用 `GET` 请求一律 `405`。字段与错误码见 [CONTRACT.md](CONTRACT.md) —— 该表与
+> `lib/index.js` 注册的路由由 `test/docs.mjs` 双向校验，改代码不改表会红。
 
 ## 安装（开发）
 
@@ -469,38 +480,6 @@ Edge 走它自带的更新服务：winget 目录里的 `Microsoft.Edge` 是企�
 > macOS 上只枚举标准应用目录。应用如果装在别处（例如 `~/Desktop` 或自定义目录），
 > 本插件看不到它 —— 这不是漏扫，是扫描范围之外。
 
-## 1.3.16 性能（相对 1.3.15 发布版）
-
-- **macOS「全部更新」两段式**：先并发 `brew fetch --cask` 预下载（并发度 3，
-  落 Homebrew 自己的下载缓存），再串行 `brew upgrade` / `install --force` 安装与
-  复核。实测基线 3 应用 320s → 下载与安装解耦后总时长 ≈ 并发下载最大值 +
-  串行安装之和。判定结果与成功/失败语义不变。
-- **macOS 更新前预检并发化**：下载源探测（github 系 1MB 实测）与 pkg-sudo 判定
-  从逐个串行改为循环外并发（并发度 3）。
-- **brew 过程行进运行日志**：`==> Downloading / Installing` 等过程行带 token
-  前缀写入日志并去重——更新一个应用几分钟不再是「0/3 0%」黑盒。
-- **macOS 扫描三阶段并发**：枚举 `.app` / brew 三连 / cask 目录竞速并发执行，
-  冷态（brew 自动刷新 API 元数据 20s+、目录竞速 60s）从相加变取最大。
-- 扫描与更新各阶段补 `阶段耗时：…s` 计时日志。
-
-## 1.3.15 加固（相对 1.3.14 发布版）
-
-- **写操作双闸门**：宿主对写路由显式校验 `method === "POST"`，并在 `confirm:true` 之外
-  要求 `csrfToken`（由 `GET /state.json` 下发、不落盘）；兼容模式下无凭据的跨站 / 脚本请求
-  拿不到它，无法再驱动「下载 + 提权静默安装」。
-- **`/cancel` 可指定目标**：`target: "scan" | "update" | "all"`（默认 `all`），不再一按全停；
-  界面在扫描中也能取消。
-- **macOS 自定义下载目录**：`/settings` 的 `downloadDir` 现在接受以 `/` 开头的 POSIX 绝对路径。
-- **卸载清理**：cordis 卸载时 abort 后台 scan / update 任务并清掉自动重扫 timer，不再留幽灵任务。
-- **版本算法**：`+build` 按 SemVer 视为元数据、尾缀大小写不敏感、`normalizeVersionKey` 不再碰撞。
-- **子进程**：`StringDecoder` 逐块解码（中文跨 chunk 不再变 U+FFFD）、POSIX 按进程组取消。
-- **下载**：并发预下载（独立子目录消除目录 diff 竞态）、网络抖动重试、磁盘配额与清理、
-  `dryRun` 不再被删包；复核改为首立即 + 递增退避 + 总时限。
-- **界面**：结果面板补全 `installOk / verified / hash / durationMs / unverifiable` 等字段、
-  启用 `locale`（`zh-CN` / `en`）、键盘可调列宽等 a11y 改进。
-
-> 具体改动与验证结果见仓库工作区的 `dsh-app-updater-修复说明-*.md`（不随本包发布）。
-
 ## 卸载
 
 1. 从 profile 的 `package.json` 里删掉 `dsh.profile.bundles` 中的 `dsh-app-updater` 与 `dependencies` 中的对应条目。
@@ -521,6 +500,9 @@ Edge 走它自带的更新服务：winget 目录里的 `Microsoft.Edge` 是企�
 | `lib/state.js` | 状态与设置持久化（原子写）、CSRF token、跨平台设置裁剪 |
 | `lib/proc.js` | 子进程执行（超时 / AbortSignal / 进程组取消 / StringDecoder） |
 | `lib/macos.js` | macOS 数据层：`.app` 枚举、cask 目录竞速与缓存、列表组装 |
+| `lib/mas.js` | 1.5.0：App Store 应用经 `mas` 比较与更新（权限探测、`sudo -n` 免密判定） |
+| `lib/pkg-install.js` | 1.5.0：pkg 型 cask 直装（官方 sha256 校验、`.dmg` 内取包、失败回滚 `.app`） |
+| `lib/multipart.js` | 1.5.0：16 线程分段下载（Range 协商、不支持分段时退回单连接） |
 | `lib/appcast.js` | 非 Homebrew 应用官网更新源（Sparkle / Electron，只读） |
 | `lib/elevate.js` | Windows UAC 提权（临时文件 IPC + 进程树取消） |
 | `lib/platform.js` | 系统 / 架构 / 引擎识别 |

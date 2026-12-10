@@ -37,7 +37,9 @@
     "dsh": ">=0.1.5-rc.1 <0.2.0-0 || >=0.2.0-rc.2 <0.3.0-0"
   },
   "scripts": {
-    "test": "node test/unit.mjs && node test/render.mjs && node test/deny.mjs"
+    "test": "node test/unit.mjs && node test/render.mjs && node test/deny.mjs && node test/contract.mjs && node test/docs.mjs",
+    "release:check": "node scripts/release-check.mjs",
+    "release:check:tag": "node scripts/release-check.mjs --tag"
   },
   "dsh": {
     "bundle": {

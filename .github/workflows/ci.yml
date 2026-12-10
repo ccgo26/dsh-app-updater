@@ -1,0 +1,47 @@
+name: CI
+
+# 每次 push / PR 都跑：五套测试 + 发版前置断言。
+#
+# 为什么单独有这个文件（release.yml 只在打 tag 时跑）：
+#   文档与代码的漂移必须在 **PR 时**就红，而不是等到发版那一刻才发现。
+#   test/docs.mjs 检查的正是「README/CONTRACT 里关于代码的事实」——
+#   路由表、设置键、文件清单、reason 枚举、版本一致性。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+
+      # 五套测试：unit / render / deny / contract / docs。
+      # 全部不依赖真实的 winget / Homebrew —— 平台一律用注入参数模拟，Linux 上能跑。
+      - name: Test
+        run: npm test
+
+      # 发版前置断言（版本一致、包内容、文档里的版本引用）。
+      # CI 模式跳过「工作区干净」与「测试全绿」这两项 —— 上面刚跑过，检出也不会有脏文件。
+      - name: Release preconditions
+        run: node scripts/release-check.mjs --ci
+
+      # 文档体积预算：超过就是文档又长回来了，需要显式评审。
+      # 预算断言在 test/docs.mjs 里，这里只把结论写进 Job Summary 便于 review 时看到。
+      - name: Report doc budget
+        if: always()
+        run: |
+          {
+            echo "### 文档体积"
+            echo ""
+            for f in README.md CONTRACT.md RELEASING.md CHANGELOG.md README.en.md; do
+              printf -- "- %s: %s 字节\n" "$f" "$(wc -c < "$f")"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
