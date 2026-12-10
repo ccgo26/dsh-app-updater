@@ -2,14 +2,20 @@
  * 文档一致性测试：把「文档说的事」变成会失败的断言。
  *
  * 为什么需要它：CONTRACT.md / README.md / RELEASING.md 里大量句子是**关于代码的事实**
- * （有哪些路由、有哪些设置键、默认值是什么、有哪些文件、版本号几处必须一致）。
- * 这类句子由人维护必然漂移 —— 实测已经漂了三处（README 路由表漏 check-update /
- * self-update，文件表漏 mas.js / multipart.js / pkg-install.js，设置表漏 5 个键）。
+ * （有哪些路由、有哪些设置键、默认值是什么、有哪些文件）。这类句子由人维护必然漂移，
+ * 而漂移不会出声 —— 实测在本仓库已经漂了四处：
+ *   - README 路由表漏了 check-update / self-update
+ *   - README 文件表漏了 mas.js / multipart.js / pkg-install.js
+ *   - README 设置表漏了 5 个键
+ *   - CONTRACT 的 reason 枚举漏了 store-current / store-needs-sudo
  *
  * 与其要求「写文档的人别忘」，不如让忘记变成红。
  *
- * 注意：这里**不检查**判断类内容（为什么不做官网直下、为什么 --adopt 不能升级），
+ * **不检查判断类内容**（为什么不做官网直下、为什么 --adopt 不能升级、为什么准入不重复认证）。
  * 那些机器判不了，只能靠评审。本文件只覆盖能判的。
+ *
+ * 文档被整体删除时，与它相关的断言**跳过**而不是失败 —— 本测试守的是
+ * 「文档与代码不一致」，不是「每份文档都必须存在」。仓库可以有意删掉整份文档。
  *
  * 运行：node test/docs.mjs
  */
@@ -31,11 +37,23 @@ function ok(cond, label, extra) {
     console.log(`  ✗ ${label}${extra === undefined ? "" : ` — ${JSON.stringify(extra)}`}`);
   }
 }
+function skip(label) {
+  checks += 1;
+  console.log(`  · ${label}`);
+}
 function group(name) {
   console.log(`\n${name}`);
 }
 
 const read = (p) => readFileSync(join(root, p), "utf8");
+function exists(p) {
+  try {
+    readFileSync(join(root, p));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** 抽 markdown 表格的数据行（跳过表头分隔线）。 */
 function tableRows(md, headingPredicate) {
@@ -55,7 +73,7 @@ function tableRows(md, headingPredicate) {
     if (/^#+\s/.test(line) && seenTable) break;
     if (!line.startsWith("|")) continue;
     seenTable = true;
-    if (/^\|\s*-{2,}/.test(line) || /^\|\s*:?-{2,}/.test(line)) continue;
+    if (/^\|\s*:?-{2,}/.test(line)) continue;
     const cells = line
       .replace(/^\|/, "")
       .replace(/\|\s*$/, "")
@@ -70,137 +88,142 @@ function tableRows(md, headingPredicate) {
 const pkg = JSON.parse(read("package.json"));
 const defaults = (await import("../lib/state.js")).defaultSettings();
 
+const HAS_README = exists("README.md");
+const HAS_CONTRACT = exists("CONTRACT.md");
+const HAS_RELEASING = exists("RELEASING.md");
+
+const readme = HAS_README ? read("README.md") : "";
+const contract = HAS_CONTRACT ? read("CONTRACT.md") : "";
+const releasing = HAS_RELEASING ? read("RELEASING.md") : "";
+
 /* ------------------------------------------------------------------ *
  * 1. README 接口表 == 真实注册的路由
  * ------------------------------------------------------------------ */
 group("README「接口（宿主半身）」表");
 
-const readme = read("README.md");
-const ifaceRows = tableRows(readme, (h) => h.includes("接口"));
-ok(ifaceRows.length > 0, "找到接口表", { rows: ifaceRows.length });
+if (!HAS_README) {
+  skip("README 不存在，跳过接口表检查");
+} else {
+  const ifaceRows = tableRows(readme, (h) => h.includes("接口"));
+  ok(ifaceRows.length > 0, "找到接口表", { rows: ifaceRows.length });
 
-const documentedRoutes = ifaceRows
-  .filter((r) => /^(GET|POST)$/.test(r[0]))
-  .map((r) => ({ method: r[0], path: r[1].replace(/`/g, "") }));
+  const documentedRoutes = ifaceRows
+    .filter((r) => /^(GET|POST)$/.test(r[0]))
+    .map((r) => ({ method: r[0], path: r[1].replace(/`/g, "") }));
 
-/* 真实路由：不 mock 宿主，直接读 index.js 里的 register("...") 调用 */
-const indexSource = read("lib/index.js");
-const registeredPaths = [...indexSource.matchAll(/register\("([^"]+)"/g)].map((m) => `/dsh-app-updater${m[1]}`);
-const WRITE = ["/scan", "/update", "/cancel", "/settings", "/open-downloads", "/self-update"];
-const realRoutes = registeredPaths.map((p) => ({
-  method: WRITE.includes(p.replace("/dsh-app-updater", "")) ? "POST" : "GET",
-  path: p,
-}));
+  /* 真实路由：不 mock 宿主，直接读 index.js 里的 register("...") 调用。 */
+  const indexSource = read("lib/index.js");
+  const registeredPaths = [...indexSource.matchAll(/register\("([^"]+)"/g)].map((m) => `/dsh-app-updater${m[1]}`);
+  const WRITE = ["/scan", "/update", "/cancel", "/settings", "/open-downloads", "/self-update"];
+  const realRoutes = registeredPaths.map((p) => ({
+    method: WRITE.includes(p.replace("/dsh-app-updater", "")) ? "POST" : "GET",
+    path: p,
+  }));
 
-const docSet = documentedRoutes.map((r) => `${r.method} ${r.path}`).sort();
-const realSet = realRoutes.map((r) => `${r.method} ${r.path}`).sort();
+  const docSet = documentedRoutes.map((r) => `${r.method} ${r.path}`).sort();
+  const realSet = realRoutes.map((r) => `${r.method} ${r.path}`).sort();
 
-ok(
-  JSON.stringify(docSet) === JSON.stringify(realSet),
-  "文档路由表与 index.js 逐条相同",
-  {
+  ok(JSON.stringify(docSet) === JSON.stringify(realSet), "文档路由表与 index.js 逐条相同", {
     missingFromDoc: realSet.filter((r) => !docSet.includes(r)),
     staleInDoc: docSet.filter((r) => !realSet.includes(r)),
-  }
-);
-
-/* 每条文档路由都必须真的能挂上（不是只在表里存在） */
-ok(documentedRoutes.every((r) => r.path.startsWith("/dsh-app-updater/")), "所有文档路由都在插件前缀下");
+  });
+  ok(
+    documentedRoutes.every((r) => r.path.startsWith("/dsh-app-updater/")),
+    "所有文档路由都在插件前缀下"
+  );
+}
 
 /* ------------------------------------------------------------------ *
  * 2. README 设置表 == defaultSettings()
  * ------------------------------------------------------------------ */
 group("README「设置项」表");
 
-const settingRows = tableRows(readme, (h) => h.includes("设置项"));
-const documentedKeys = settingRows
-  .map((r) => (r[0] || "").replace(/`/g, ""))
-  .filter((k) => /^[a-zA-Z][a-zA-Z0-9]*$/.test(k));
+if (!HAS_README) {
+  skip("README 不存在，跳过设置表检查");
+} else {
+  const settingRows = tableRows(readme, (h) => h.includes("设置项"));
+  const documentedKeys = settingRows
+    .map((r) => (r[0] || "").replace(/`/g, ""))
+    .filter((k) => /^[a-zA-Z][a-zA-Z0-9]*$/.test(k));
 
-const realKeys = Object.keys(defaults).sort();
-ok(
-  JSON.stringify([...documentedKeys].sort()) === JSON.stringify(realKeys),
-  "设置表键集合 == defaultSettings() 键集合",
-  {
+  const realKeys = Object.keys(defaults).sort();
+  ok([...documentedKeys].sort().join() === realKeys.join(), "设置表键集合 == defaultSettings() 键集合", {
     missingFromDoc: realKeys.filter((k) => !documentedKeys.includes(k)),
     staleInDoc: documentedKeys.filter((k) => !realKeys.includes(k)),
-  }
-);
+  });
 
-/* 默认值列必须与代码一致（true / false / 空 / 数字） */
-const valueDrift = [];
-for (const row of settingRows) {
-  const key = (row[0] || "").replace(/`/g, "");
-  if (!(key in defaults)) continue;
-  const claimed = (row[1] || "").replace(/`/g, "").trim();
-  const actual = defaults[key];
-  const asText = actual === "" ? "空" : String(actual);
-  if (claimed !== asText) valueDrift.push({ key, documented: claimed, actual });
+  /* 默认值列必须与代码一致（true / false / 空 / 数字）。 */
+  const valueDrift = [];
+  for (const row of settingRows) {
+    const key = (row[0] || "").replace(/`/g, "");
+    if (!(key in defaults)) continue;
+    const claimed = (row[1] || "").replace(/`/g, "").trim();
+    const actual = defaults[key];
+    const asText = actual === "" ? "空" : String(actual);
+    if (claimed !== asText) valueDrift.push({ key, documented: claimed, actual });
+  }
+  ok(valueDrift.length === 0, "设置表「默认」列与代码默认值一致", valueDrift);
 }
-ok(valueDrift.length === 0, "设置表「默认」列与代码默认值一致", valueDrift);
 
 /* ------------------------------------------------------------------ *
  * 3. README「文件」表 == lib/ 实际文件
  * ------------------------------------------------------------------ */
 group("README「文件」表");
 
-const fileRows = tableRows(readme, (h) => h.trim() === "## 文件");
-const documentedLib = fileRows
-  .map((r) => (r[0] || "").replace(/`/g, ""))
-  .filter((f) => f.startsWith("lib/") && f.endsWith(".js"))
-  .map((f) => f.replace("lib/", ""));
+if (!HAS_README) {
+  skip("README 不存在，跳过文件表检查");
+} else {
+  const fileRows = tableRows(readme, (h) => h.trim() === "## 文件");
+  const documentedLib = fileRows
+    .map((r) => (r[0] || "").replace(/`/g, ""))
+    .filter((f) => f.startsWith("lib/") && f.endsWith(".js"))
+    .map((f) => f.replace("lib/", ""));
 
-const actualLib = readdirSync(join(root, "lib"))
-  .filter((f) => f.endsWith(".js"))
-  .sort();
+  const actualLib = readdirSync(join(root, "lib"))
+    .filter((f) => f.endsWith(".js"))
+    .sort();
 
-ok(
-  JSON.stringify([...documentedLib].sort()) === JSON.stringify(actualLib),
-  "文件表 lib/*.js 与磁盘逐字相同（新增模块必须写进表）",
-  {
+  ok([...documentedLib].sort().join() === actualLib.join(), "文件表 lib/*.js 与磁盘逐字相同（新增模块必须写进表）", {
     missingFromDoc: actualLib.filter((f) => !documentedLib.includes(f)),
     staleInDoc: documentedLib.filter((f) => !actualLib.includes(f)),
-  }
-);
+  });
+}
 
 /* ------------------------------------------------------------------ *
  * 4. CONTRACT.md 的 reason 枚举 == REASON_TEXT 键表
  * ------------------------------------------------------------------ */
 group("CONTRACT.md reason 枚举");
 
-const contract = read("CONTRACT.md");
 const clientSource = read("lib/client.js");
 const reasonTextBlock = clientSource.match(/const REASON_TEXT = \{([\s\S]*?)\n    \};/);
 const reasonKeys = [...(reasonTextBlock ? reasonTextBlock[1] : "").matchAll(/^\s*"?([a-z][a-z-]*)"?\s*:/gm)]
   .map((m) => m[1])
   .sort();
 
-const contractReasonLine = contract
-  .split("\n")
-  .find((l) => /"reason":\s*null\s*,?\s*\/\//.test(l));
-ok(Boolean(contractReasonLine), "CONTRACT.md 里有 reason 枚举行");
+if (!HAS_CONTRACT) {
+  skip("CONTRACT.md 不存在，跳过 reason 枚举检查");
+} else {
+  const contractReasonLine = contract.split("\n").find((l) => /"reason":\s*null\s*,?\s*\/\//.test(l));
+  ok(Boolean(contractReasonLine), "CONTRACT.md 里有 reason 枚举行");
 
-const docReasonValues = contractReasonLine
-  ? [
-      ...contractReasonLine
-        .slice(contractReasonLine.indexOf("//"))
-        .matchAll(/"([a-z][a-z-]*)"/g),
-    ]
-      .map((m) => m[1])
-      .sort()
-  : [];
+  const docReasonValues = contractReasonLine
+    ? [...contractReasonLine.slice(contractReasonLine.indexOf("//")).matchAll(/"([a-z][a-z-]*)"/g)]
+        .map((m) => m[1])
+        .sort()
+    : [];
 
-ok(
-  JSON.stringify(docReasonValues) === JSON.stringify(reasonKeys),
-  "CONTRACT 的 reason 枚举 == client.js REASON_TEXT 键表（漂移就是界面空白行）",
-  {
-    missingFromDoc: reasonKeys.filter((r) => !docReasonValues.includes(r)),
-    staleInDoc: docReasonValues.filter((r) => !reasonKeys.includes(r)),
-  }
-);
+  ok(
+    docReasonValues.join() === reasonKeys.join(),
+    "CONTRACT 的 reason 枚举 == client.js REASON_TEXT 键表（漂移就是界面空白行）",
+    {
+      missingFromDoc: reasonKeys.filter((r) => !docReasonValues.includes(r)),
+      staleInDoc: docReasonValues.filter((r) => !reasonKeys.includes(r)),
+    }
+  );
+}
 
 /* ------------------------------------------------------------------ *
- * 5. 版本号三处一致（CI 也在查，这里本地就能查）
+ * 5. 版本一致性（无论文档是否齐全都要查）
  * ------------------------------------------------------------------ */
 group("版本一致性");
 
@@ -210,41 +233,35 @@ ok(Boolean(clTop), "CHANGELOG 顶部有 `## [x.y.z]` 标题");
 if (clTop) ok(clTop[1] === pkg.version, `CHANGELOG 顶部版本 ${clTop[1]} == package.json ${pkg.version}`);
 
 /* 只有一类版本号是**必须**真实的：安装 / 自更新命令里显式 pin 的版本。
-   历史小节的「1.3.16 性能」这类标题是合法的历史引用，不该被这条规则误伤。
-   把不存在的版本写进可复制的命令，用户复制即失败 —— 这才是真会伤人的漂移。 */
-const releasedVersions = new Set(
-  [...readAllVersions().matchAll(/(?:^|\n)##? \[?([0-9]+\.[0-9]+\.[0-9]+)\]?/g)].map((m) => m[1])
-);
-function readAllVersions() {
-  return changelog;
-}
-
-const suspicious = [];
-for (const [file, text] of [["README.md", readme], ["RELEASING.md", read("RELEASING.md")]]) {
+   历史小节的「1.3.16 性能」是合法引用，不该被这条规则误伤。 */
+const releasedVersions = new Set([...changelog.matchAll(/^##? \[?([0-9]+\.[0-9]+\.[0-9]+)\]?/gm)].map((m) => m[1]));
+const badPins = [];
+for (const [file, text] of [
+  ["README.md", readme],
+  ["RELEASING.md", releasing],
+]) {
   for (const m of text.matchAll(/dsh-app-updater@(<[^>]+>|[0-9]+\.[0-9]+\.[0-9]+)/g)) {
     const v = m[1];
-    if (v.startsWith("<")) continue; /* 占位符，不是具体版本 */
+    if (v.startsWith("<")) continue;
     if (releasedVersions.has(v) || v === pkg.version) continue;
-    suspicious.push({ file, command: `dsh-app-updater@${v}` });
+    badPins.push(`${file}: dsh-app-updater@${v}`);
   }
 }
-ok(suspicious.length === 0, "文档里可复制的安装命令 pin 的版本都真实存在", suspicious);
+ok(badPins.length === 0, "文档里可复制的安装命令 pin 的版本都真实存在", badPins);
 
 /* ------------------------------------------------------------------ *
  * 6. 文档里引用的文件路径都存在
  * ------------------------------------------------------------------ */
 group("文档引用的路径");
 
-const docs = ["README.md", "CONTRACT.md", "RELEASING.md"];
+const presentDocs = ["README.md", "CONTRACT.md", "RELEASING.md"].filter(exists);
 const missingPaths = [];
-for (const doc of docs) {
-  const text = read(doc);
-  for (const m of text.matchAll(/`(lib\/[a-z-]+\.js|test\/[a-z-]+\.mjs|\.github\/workflows\/[a-z-]+\.yml)`/g)) {
-    const rel = m[1];
+for (const doc of presentDocs) {
+  for (const m of read(doc).matchAll(/`(lib\/[a-z-]+\.js|test\/[a-z-]+\.mjs|\.github\/workflows\/[a-z-]+\.yml)`/g)) {
     try {
-      readFileSync(join(root, rel));
+      readFileSync(join(root, m[1]));
     } catch {
-      missingPaths.push({ doc, rel });
+      missingPaths.push({ doc, rel: m[1] });
     }
   }
 }
@@ -257,11 +274,11 @@ group("禁止硬编码测试项数");
 
 /**
  * 项数每次新增断言都会变，写进文档必然过期（历史上写过 153/51/12、36/32，全是旧值）。
- * 正确写法是「以 npm test 输出为准」。这条规则机器可判，所以不必靠评审记住。
+ * 正确写法是「以 npm test 输出为准」。这条规则机器可判，不必靠评审记住。
  */
 const countPattern = /(\d+)\s*\/\s*(\d+)\s*(?:项|个)?(?:断言|测试|全部通过)/;
 const hardcoded = [];
-for (const doc of docs) {
+for (const doc of presentDocs) {
   for (const line of read(doc).split("\n")) {
     if (countPattern.test(line) && !/以\s*`?npm test`?\s*(?:的)?实际输出为准/.test(line)) {
       hardcoded.push({ doc, line: line.trim().slice(0, 90) });
@@ -275,37 +292,28 @@ ok(hardcoded.length === 0, "文档里没有硬编码的测试项数（必须写�
  * ------------------------------------------------------------------ */
 group("RELEASING 与 CI 一致");
 
-const releasing = read("RELEASING.md");
 const workflow = read(".github/workflows/release.yml");
-
-ok(releasing.includes("git tag"), "RELEASING 描述了打 tag 发版");
-ok(/tags:\s*\n\s*-\s*"v\*"/.test(workflow), "workflow 由 v* tag 触发（与 RELEASING 一致）");
-ok(workflow.includes("npm test"), "workflow 跑 npm test（与 RELEASING 的「三套测试必须全绿」一致）");
-ok(workflow.includes("npm publish"), "workflow 执行 npm publish");
-/* workflow 的注释里会解释「为什么不能传 --provenance」，所以只检查真实 run 行。 */
+/* 只看真实 run 行：注释里会解释「为什么不能传 --provenance」，不该被判为违规。 */
 const workflowRuns = workflow
   .split("\n")
   .filter((l) => !/^\s*#/.test(l))
   .join("\n");
-ok(
-  !/npm publish[^\n]*--provenance/.test(workflowRuns),
-  "workflow 的 npm publish 不带 --provenance（OIDC 下自动生成，多传会报错）"
-);
-ok(
-  !/registry-url:/.test(workflow.replace(/#.*$/, "")),
-  "workflow 不设 registry-url（会写入空 _authToken 抢占 OIDC）"
-);
-ok(
-  releasing.includes("dsh-app-updater.tgz"),
-  "RELEASING 写明资产名 dsh-app-updater.tgz（不带版本号）"
-);
-ok(
-  /grep -qx 'dsh-app-updater\.tgz'/.test(workflow),
-  "workflow 里有资产名断言（与 RELEASING 第 4 节一致）"
-);
+
+if (!HAS_RELEASING) {
+  skip("RELEASING.md 不存在，跳过与 CI 的一致性检查");
+} else {
+  ok(/git tag/.test(releasing), "RELEASING 描述了打 tag 发版");
+  ok(/tags:\s*\n\s*-\s*"v\*"/.test(workflow), "workflow 由 v* tag 触发（与 RELEASING 一致）");
+  ok(workflowRuns.includes("npm test"), "workflow 跑 npm test（与 RELEASING 的「三套测试必须全绿」一致）");
+  ok(workflowRuns.includes("npm publish"), "workflow 执行 npm publish");
+  ok(!/npm publish[^\n]*--provenance/.test(workflowRuns), "workflow 的 npm publish 不带 --provenance（OIDC 下自动生成）");
+  ok(!/registry-url:/.test(workflowRuns), "workflow 不设 registry-url（会写入空 _authToken 抢占 OIDC）");
+  ok(/dsh-app-updater\.tgz/.test(releasing), "RELEASING 写明资产名 dsh-app-updater.tgz（不带版本号）");
+  ok(/grep -qx 'dsh-app-updater\.tgz'/.test(workflow), "workflow 里有资产名断言（与 RELEASING 第 4 节一致）");
+}
 
 /* ------------------------------------------------------------------ *
- * 9. 包体积：文档不得无人看管地膨胀
+ * 9. 文档体积预算：不得无人看管地膨胀
  * ------------------------------------------------------------------ */
 group("文档体积预算");
 
@@ -314,11 +322,15 @@ group("文档体积预算");
  * 并在这里留一句为什么 —— 后者本身就是一次评审。
  */
 const DOC_BUDGET = {
-  "README.md": 36000,
-  "CONTRACT.md": 17000,
-  "RELEASING.md": 11000,
+  "README.md": 34000,
+  "CONTRACT.md": 16000,
+  "RELEASING.md": 10000,
 };
 for (const [doc, limit] of Object.entries(DOC_BUDGET)) {
+  if (!exists(doc)) {
+    skip(`${doc} 不存在`);
+    continue;
+  }
   const bytes = readFileSync(join(root, doc)).length;
   ok(bytes <= limit, `${doc} ${bytes} ≤ ${limit} 字节`);
 }
