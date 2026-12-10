@@ -106,8 +106,8 @@ State file: `%USERPROFILE%\.dsh\dsh-app-updater\state.json`
 | `useSelfUpdater` | `true` | Try the app's built-in updater first (Edge and friends); fall back to the vendor installer when it does not take effect. |
 
 Most of the above are toggles in the plugin's own settings panel (plus a text field for
-`downloadDir`). The numeric and platform-specific keys — `downloadThreads`,
-`useWingetDownload`, `useSelfUpdater` — have **no UI control** and are API-only:
+`downloadDir`). These three have **no UI control** and are API-only:
+`downloadThreads`, `useWingetDownload`, `useSelfUpdater` —
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \

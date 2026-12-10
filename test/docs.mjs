@@ -226,6 +226,42 @@ if (!HAS_CONTRACT) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 4.6 「哪些设置在面板里可改」必须与 client.js 的 TOGGLES 一致
+ * ------------------------------------------------------------------ */
+group("面板可改项 vs 文档");
+
+/* 面板只有布尔开关 + downloadDir 一个文本框，没有数值输入。
+   文档若声称「都能在面板改」，用户会去找一个不存在的控件。 */
+const clientSrc = read("lib/client.js");
+const toggleBlock = clientSrc.slice(
+  clientSrc.indexOf("const TOGGLES = ["),
+  clientSrc.indexOf("];", clientSrc.indexOf("const TOGGLES = ["))
+);
+const panelKeys = new Set([...toggleBlock.matchAll(/key:\s*"([a-zA-Z]+)"/g)].map((m) => m[1]));
+panelKeys.add("downloadDir"); /* 独立文本框 */
+
+const apiOnly = Object.keys(defaults).filter((k) => !panelKeys.has(k)).sort();
+ok(panelKeys.size >= 10, `面板可改项 ${panelKeys.size} 个（含 downloadDir）`, [...panelKeys].sort());
+
+/**
+ * 光在文档任意位置出现键名不算数 —— 表格里本来就有全部键名。
+ * 真正要断言的是：那句「这些只能走 API」的说明里把 apiOnly 列全了。
+ * 否则用户看到表格会以为界面上有对应控件（其实没有）。
+ */
+for (const [doc, text] of [["README.md", readme], ["README.en.md", readmeEn]]) {
+  if (!text) continue;
+  /* 抓「只能走 API / API-only」那句话所在的段落 */
+  const m = text.match(/[^\n]*(只能走 API|API-only)[\s\S]{0,600}?(?:\n\s*\n|```)/);
+  if (!m) {
+    ok(false, `${doc} 有「只能走 API」的说明`);
+    continue;
+  }
+  const para = m[0];
+  const missing = apiOnly.filter((k) => !para.includes(k));
+  ok(missing.length === 0, `${doc} 的「只能走 API」说明列全了这些键`, { apiOnly, missing, para: para.slice(0, 160) });
+}
+
+/* ------------------------------------------------------------------ *
  * 5. 版本一致性（无论文档是否齐全都要查）
  * ------------------------------------------------------------------ */
 group("版本一致性");
@@ -325,7 +361,7 @@ group("文档体积预算");
  * 并在这里留一句为什么 —— 后者本身就是一次评审。
  */
 const DOC_BUDGET = {
-  "README.md": 30500,
+  "README.md": 30700,
   "README.en.md": 17250,
   "CONTRACT.md": 13500,
   [RELEASING_PATH]: 10000,

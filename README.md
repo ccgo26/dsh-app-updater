@@ -271,7 +271,11 @@ brew install --cask --force <token>
 | `autoElevate` | `true` | **自动提权安装**：需要管理员的安装包（MSI、写入 `Program Files`）改由管理员上下文执行；UAC 开启时每次安装会弹一次确认。 |
 | `useSelfUpdater` | `true` | 先试应用自带的更新服务（Edge 等），没生效再退回官网全量安装包。 |
 
-用 API 改设置（等价于设置面板，适合脚本化）：
+**哪些能在面板里改，哪些只能走 API**：开关类（`keepInstallers` / `dryRun` /
+`matchSystemArch` / `useMultiThreadDownload` / `autoElevate` / `hashFallbackUpgrade` /
+`includeStoreApps` / `includeRegistryOnly` / `useMas` / `includeUnmanagedApps` /
+`checkOfficialSources`）与 `downloadDir` 有界面控件；`downloadThreads` /
+`useWingetDownload` / `useSelfUpdater` **没有界面控件，只能走 API**：
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \
