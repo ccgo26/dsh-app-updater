@@ -346,15 +346,88 @@ ok(PACKAGE_NAME === pkg.name, "plugin-version 的 PACKAGE_NAME 与 package.json 
 ok(pkg.repository.url.includes(pkg.name), "repository.url 与包名一致（市场 sourceUrl 依赖它）");
 
 /* ------------------------------------------------------------------ *
- * 7. 测试入口：npm test 必须真的跑全部三套
+ * 7. 测试入口：npm test 必须真的跑全部套件
  * ------------------------------------------------------------------ */
 group("测试入口");
 
 const scripts = pkg.scripts.test;
-for (const suite of ["test/unit.mjs", "test/render.mjs", "test/deny.mjs"]) {
-  ok(scripts.includes(suite), `npm test 包含 ${suite}`);
+/**
+ * 套件名单**从 package.json 派生**，不在这里手抄。
+ * 手抄会漂：仓库从三套长到五套时，断言本身停在「三套」，于是它校验的是一个过期事实
+ * —— 拿过期值对过期值，永远绿。
+ */
+const declaredSuites = [...scripts.matchAll(/node\s+(test\/[a-z-]+\.mjs)/g)].map((m) => m[1]);
+
+for (const suite of declaredSuites) {
+  ok(Boolean(suite) && readFileSync(join(here, "..", suite), "utf8").length > 0, `npm test 声明的 ${suite} 真实存在`);
 }
+ok(declaredSuites.length >= 5, `npm test 至少跑 5 套（实际 ${declaredSuites.length} 套）`, declaredSuites);
 ok(!scripts.includes("test/harness.mjs"), "test/harness.mjs 不在 npm test 里（无断言，不计分）");
+
+/* 文档里说的套数必须与 package.json 一致 —— 别再出现「文档写三套、实际五套」 */
+group("文档与套数");
+
+for (const doc of ["README.md", "RELEASING.md"]) {
+  const p = join(here, "..", doc);
+  let text = "";
+  try {
+    text = readFileSync(p, "utf8");
+  } catch {
+    console.log(`  · ${doc} 不存在，跳过`);
+    continue;
+  }
+  /* 只抓「三套 / 四套 / 五套…测试」这种套数说法 */
+  const claims = [...text.matchAll(/([一二三四五六七八九十]|\d+)\s*套(?:测试)?/g)].map((m) => m[0]);
+  const CN = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  const wrong = claims.filter((c) => {
+    const raw = c.match(/^([一二三四五六七八九十]|\d+)/)[1];
+    const n = CN[raw] !== undefined ? CN[raw] : Number(raw);
+    return n !== declaredSuites.length;
+  });
+  ok(wrong.length === 0, `${doc} 里的「套数」与 package.json 一致（应为 ${declaredSuites.length} 套）`, { wrong, claims });
+}
+
+/* ------------------------------------------------------------------ *
+ * 8. 语义断言：文档曾教错行为的地方，现在由代码形态守着
+ * ------------------------------------------------------------------ */
+group("语义断言");
+
+/**
+ * 这三条来自一次真实审计：文档写了「清单缺该架构时自动退回自动匹配」，
+ * 而代码（engine.js 1.4.6）明确**不再**退回，理由是会装错架构。
+ * 文档教错行为比文档过期更严重 —— 它会让人按错的语义改代码。
+ */
+
+/* (a) 架构不可用时不退回自动匹配 */
+const engineSource = readFileSync(join(here, "..", "lib", "engine.js"), "utf8");
+ok(
+  /isArchNotFoundError\(text\)/.test(engineSource) && /archUnavailable: true/.test(engineSource),
+  "架构包缺失走 archUnavailable 失败路径"
+);
+ok(
+  !/archUnavailable[\s\S]{0,400}?currentFlag\s*=\s*"auto"/.test(engineSource),
+  "架构不可用后不会把 currentFlag 改成 auto（不退回自动匹配）"
+);
+
+/* (b) item.kind 的取值域 */
+const macosSource = readFileSync(join(here, "..", "lib", "macos.js"), "utf8");
+const kindValues = new Set();
+for (const src of [engineSource, macosSource]) {
+  for (const m of src.matchAll(/\bkind\s*:\s*(null|"([a-z]+)")/g)) {
+    kindValues.add(m[1] === "null" ? null : m[2]);
+  }
+}
+const KIND_DOMAIN = [null, "cask", "app"];
+const badKinds = [...kindValues].filter((k) => !KIND_DOMAIN.includes(k));
+ok(badKinds.length === 0, "item.kind 取值域 ⊆ {null, cask, app}（exe/msi/msix/inno 是 installerType）", {
+  badKinds,
+  found: [...kindValues],
+});
+
+/* (c) installerType 与 kind 是两个不同字段，别混 */
+ok(/installerType/.test(engineSource), "engine.js 里存在独立的 installerType 字段");
+
+group("测试入口");
 
 server.close();
 console.log(`\n${failures === 0 ? "全部通过" : "存在失败"}：${checks - failures}/${checks}`);

@@ -61,7 +61,7 @@ node test/harness.mjs --scan   # 宿主半身跑真实 HTTP（非计分工具；
 git tag v<version> && git push origin v<version>
 ```
 
-CI 会自动完成：三套测试 → 版本一致性校验 → 建 GitHub Release（含资产名断言）→
+CI 会自动完成：全部测试 → 版本一致性校验 → 建 GitHub Release（含资产名断言）→
 `npm publish`（provenance 自动生成）。
 
 **这条路不需要你登录、不需要 token、不需要 2FA，也不会过期。**

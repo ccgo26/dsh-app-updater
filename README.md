@@ -434,15 +434,17 @@ dsh plugin --profile <profile> add link:/path/to/dsh-app-updater
 ## 测试
 
 ```bash
-npm test                        # = unit + render + deny，具体项数以命令输出为准
+npm test                        # 五套，具体项数以命令输出为准
 node test/unit.mjs              # 定宽表格解析、版本比较、清单与静默参数、系统/架构识别、Homebrew 解析、macOS 应用枚举与 cask 匹配、准入闸门
 node test/render.mjs            # 设置面板（按平台）、演练提示、扫描警告横幅、列宽拖拽、请求体、结果面板
 node test/deny.mjs              # 无 connection 服务时逐路由验证默认拒绝 + CSRF / method 闸门
+node test/contract.mjs          # 路由清单 / 写闸门 / settings 键 / reason 枚举 / 包元数据（契约的可执行版）
+node test/docs.mjs              # 文档与代码一致性（路由表 / 设置表 / 文件表 / 版本 / 体积预算）
 node test/harness.mjs --scan    # 用假 cordis ctx + 真 HTTP 把宿主半身跑起来（非计分工具，需 Windows + winget 才能真扫描）
 ```
 
-> 文档里的历史项数（如 `153 / 51 / 12`、`36 / 32`）都是旧值，**一律以 `npm test` 的实际输出为准**。
-> `test/harness.mjs` 没有断言、不在 `npm test` 里、不计分，不要误当成第四套测试。
+> 项数每次都变，**一律以 `npm test` 的实际输出为准**，文档里不写死数字（`test/docs.mjs` 会拦住硬编码）。
+> `test/harness.mjs` 没有断言、不在 `npm test` 里、不计分 —— 它不是 `npm test` 的一部分。
 
 > 测试不依赖本机是否装了 Homebrew：`findBrew` 的断言按「存在性」覆盖 Apple Silicon /
 > Intel / Linuxbrew 三处默认前缀（1.3.2 及以前这条断言写死 `=== null`，在真实 Mac 上恒红，
@@ -454,7 +456,7 @@ node test/harness.mjs --scan    # 用假 cordis ctx + 真 HTTP 把宿主半身�
 
 | 系统 | 架构 | 更新引擎 | 说明 |
 |---|---|---|---|
-| Windows 10 / 11 | x64 / ARM64 / x86 | **winget** | 把识别到的架构传给 `winget --architecture`；清单没有该架构的包时自动退回自动匹配并记录日志 |
+| Windows 10 / 11 | x64 / ARM64 / x86 | **winget** | 把识别到的架构传给 `winget --architecture`；清单里没有该架构的包时**按失败处理、不退回自动匹配**（自动匹配可能装错架构） |
 | macOS 11+ | Apple Silicon / Intel | **Homebrew cask** | 应用从 `/Applications` 等目录枚举，再按 cask 目录匹配；Homebrew 自己按本机架构取 cask。没装 Homebrew 时仍能列出应用，只是不能一键更新 |
 | 其它 | — | 无 | 扫描/更新接口返回 400 并说明原因 |
 

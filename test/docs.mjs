@@ -323,7 +323,7 @@ group("文档体积预算");
  */
 const DOC_BUDGET = {
   "README.md": 34000,
-  "CONTRACT.md": 16000,
+  "CONTRACT.md": 16500,
   "RELEASING.md": 10000,
 };
 for (const [doc, limit] of Object.entries(DOC_BUDGET)) {

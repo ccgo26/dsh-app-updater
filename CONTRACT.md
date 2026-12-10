@@ -21,8 +21,9 @@
 
 - 引擎选择：Windows → `winget`；macOS → `homebrew`；其它 → `none`（扫描/更新接口返回 400）。
 - 架构匹配：`settings.matchSystemArch !== false` 时，Windows 侧把 `env.wingetArch` 传给
-  `winget download/upgrade --architecture`；清单缺该架构时自动退回自动匹配并写日志。
-  macOS 侧由 Homebrew 决定 cask 架构。
+  `winget download/upgrade --architecture`。**清单里没有该架构的包时按失败处理，不退回自动匹配** ——
+  自动匹配会让 winget 挑清单里的任意架构（历史上真的把 ARM64 包装到 x64 机器上），
+  与「只更新适用于本机架构的版本」冲突。macOS 侧由 Homebrew 决定 cask 架构。
 - 提权（`lib/elevate.js`）：`settings.autoElevate !== false` 且当前进程没有管理员令牌时，
   安装类命令（安装包本体、`winget upgrade` 兜底）交给 `Start-Process -Verb RunAs` 的提权副本
   执行，退出码与输出写进临时文件后读回；`cancelled` 表示 UAC 被取消（1223）。
@@ -73,14 +74,17 @@
   "update": { "running": false, "total": 0, "done": 0, "current": null, "error": null },
   "apps": { "scannedAt": 0, "stats": { "total": 0, "upgradable": 0, "unsupported": 0 }, "items": [], "engine": "winget" },
   "log": [ { "at": 0, "level": "info|warn|error|success", "text": "..." } ],
-  "settings": { "includeStoreApps": true, "includeRegistryOnly": true, "includeUnmanagedApps": true, "checkOfficialSources": true, "downloadDir": "", "keepInstallers": true, "useWingetDownload": true, "hashFallbackUpgrade": true, "dryRun": false, "matchSystemArch": true, "autoElevate": true, "useSelfUpdater": true },
+  // settings 的完整键表与默认值**不在这里抄**（抄必然漂移，历史上这份示例就漏了
+  // useMas / downloadThreads / useMultiThreadDownload）。以 defaultSettings() 为准，
+  // 键集合由 test/contract.mjs 断言。
+  "settings": { /* 见 lib/state.js defaultSettings()，15 个键，按平台裁剪后下发 */ },
   // 写接口必须带回的 CSRF token（进程内生成、不落盘）；saveError 为最近一次写盘失败原因
   "csrfToken": "<hex>", "saveError": null,
   // 准入现状，供界面与复核确认当前走哪条路径（默认 "deny" 不会出现在能读到响应的地方）
   "admission": { "mode": "connection|connection+loopback-legacy|loopback-legacy-optin|deny", "service": true, "allowLegacyLoopback": false, "warning": null },
   // 1.4.0 起：底部版本信息区数据源（只读）。version 来自 package.json，
   // updatedAt 来自 CHANGELOG.md 顶部日期，浏览器不直接 require
-  "pluginInfo": { "version": "1.4.1", "updatedAt": "2026-11-13", "packageName": "dsh-app-updater" },
+  "pluginInfo": { "version": "<package.json version>", "updatedAt": "<CHANGELOG 顶部日期>", "packageName": "dsh-app-updater" },
   // 1.4.1：被记下「官网下载源 403」的应用个数（只下发计数，不暴露内部记录表）
   "sourceFailureCount": 0
 }
@@ -106,7 +110,8 @@
   "latestVia": "source-failure",
   "adoptHint": "发布方下载源返回 403……请等待发布方修复，或到官网手动下载新版安装",
   "sourceFailedAt": 1794563752223
-  "kind": "exe",                    // exe | msi | msix | inno | cask | app | null（未知）
+  "kind": "cask",                   // null（Windows 行与未识别）| "cask" | "app"。注意：exe/msi/msix/inno
+                                    // 属于另一个字段 installerType，不是这里
   // 1.3.18 起，仅 `reason: "app-missing"` 的行额外带：
   "missingPaths": ["/Applications/Thunder.app"],  // 磁盘上找不到、但 cask 声明过的 .app 路径
   "cleanedResidual": true          // 可选：本次扫描是否已自动清掉 Homebrew 残留记账
@@ -214,7 +219,11 @@ body `{ "confirm": true, "csrfToken": "<...>", "settings": { ... } }` → `{ "ok
 
 ### POST /dsh-app-updater/open-downloads
 
-→ `{ "ok": true, "path": "..." }`（在资源管理器中打开下载目录）
+→ `{ "ok": <bool>, "path": "...", "exists": <bool> }`。
+
+**平台差异**：只有 Windows 会真的打开资源管理器；macOS 上 `openFolder` 不做任何事，
+因此 `ok` 为 `false`（`exists` 仍如实反映目录是否存在）。别把它当成「失败」——
+目录不存在时 `ok` 也会是 false，两者要靠 `exists` 区分。
 
 ## 客户端要求
 
