@@ -63,7 +63,8 @@ Both the installer and its `.yaml` manifest are kept in the download folder, so 
 4. Tick the apps to update (or press **全部更新**), or update a single app from its row.
 5. While updating you get a progress bar, the current app name and a per-item log;
    **取消** stops the items that have not started yet.
-6. **打开下载目录** reveals the downloaded vendor installers in Explorer.
+6. **打开下载目录** reveals the downloaded vendor installers in Explorer (Windows only;
+   on macOS the route reports `ok:false` — check `exists` instead).
 
 ### Status values
 
@@ -95,8 +96,14 @@ State file: `%USERPROFILE%\.dsh\dsh-app-updater\state.json`
 | `keepInstallers` | `true` | Keep the installer after a successful update. |
 | `hashFallbackUpgrade` | `true` | Fall back to `winget upgrade` when the download fails. |
 | `dryRun` | `false` | **Rehearsal mode**: download the vendor's full installer but never install it. |
+| `checkOfficialSources` | `true` | macOS: read the app's **own** update feed (Sparkle appcast / Electron manifest) to judge whether the vendor has a newer version. Read-only; disabling shows "cannot determine". |
+| `useMas` | `true` | macOS: compare and update App Store apps through `mas`. Disabled falls back to listing only. |
 | `matchSystemArch` | `true` | Match the installer to the detected system and CPU architecture (Windows passes `--architecture`; macOS is resolved by Homebrew). |
+| `downloadThreads` | `16` | Number of connections for segmented downloads (many CDNs throttle per connection). |
+| `useMultiThreadDownload` | `true` | Windows: master switch for segmented downloads; off falls back to winget's single/dual-connection behaviour. |
 | `autoElevate` | `true` | **Automatic elevation**: install commands that need administrator rights run in an elevated copy (UAC prompts once per install, when UAC prompts at all). |
+| `useWingetDownload` | `true` | Windows: fetch the vendor's full installer with `winget download`; off goes straight to the fallback path. |
+| `useSelfUpdater` | `true` | Try the app's built-in updater first (Edge and friends); fall back to the vendor installer when it does not take effect. |
 
 Everything above is editable from the plugin's own settings panel inside the settings page.
 The panel also accepts API calls:
@@ -106,36 +113,6 @@ curl -X POST -H "Content-Type: application/json" \
   -d '{"confirm":true,"settings":{"dryRun":true}}' \
   http://127.0.0.1:<port>/dsh-app-updater/settings
 ```
-
----
-
-## macOS: no more false "update succeeded" when two metadata sources disagree (1.4.2)
-
-Before 1.4.2 the UI could show `Last update: 3 / 3 successful` while every row's
-"verified version" was still the old one (1 s each) and the list still said a new
-version was available.
-
-The plugin's update check uses a cached `cask.json` catalog, while
-`brew upgrade --cask` reads Homebrew's own API cache — two separate datasets. The
-catalog may already list a new version while Homebrew's cache refresh fails and
-falls back to a stale copy, so brew prints
-`Warning: Not upgrading ..., the latest version is already installed` and exits 0
-without installing anything. The old verifier only checked
-"installed version >= previous version", so unchanged == success.
-
-Since 1.4.2:
-
-- The verifier also compares against the scanned target version ("available").
-  If the on-disk version did not reach the target, the result is a **failure** with
-  "before / after / target" and a hint to run `brew update` in a terminal.
-- Before installing, the plugin reads the local `brew info --cask --json=v2`
-  version; if it clearly trails the catalog target it reports
-  "Homebrew metadata out of sync" instead of running a no-op upgrade.
-- Brew's "already installed" no-op output is recognized; results whose on-disk
-  `.app` version cannot be read are marked "installed, unverified" instead of
-  being reported as success.
-- The UI shows the cask catalog cache's origin and age next to "Last scan"
-  (highlighted when stale), so a two-source mismatch is visible at a glance.
 
 ---
 
@@ -231,11 +208,13 @@ the choice back to winget; Homebrew always resolves for the local architecture.
 | GET | `/dsh-app-updater/state.json` | Status, inventory, log, settings |
 | GET | `/dsh-app-updater/apps.json` | Inventory and statistics only |
 | GET | `/dsh-app-updater/health.json` | Self-check: version, environment, engine, capabilities, route count, data directory |
+| GET | `/dsh-app-updater/check-update` | Check whether the plugin itself has a newer npm release (read-only) |
 | POST | `/dsh-app-updater/scan` | `{confirm:true, force:true}` start scanning |
 | POST | `/dsh-app-updater/update` | `{confirm:true, ids:[...]}` start the update queue |
 | POST | `/dsh-app-updater/cancel` | `{confirm:true}` cancel items not yet started |
 | POST | `/dsh-app-updater/settings` | `{confirm:true, settings:{...}}` |
 | POST | `/dsh-app-updater/open-downloads` | `{confirm:true}` open the download folder |
+| POST | `/dsh-app-updater/self-update` | `{confirm:true, target:"<version>"}` upgrade the plugin itself |
 
 ## Install (from a checkout)
 
@@ -255,34 +234,6 @@ Then add `dsh-app-updater` to `dsh.profile.bundles` in the profile's `package.js
 1. Remove `dsh-app-updater` from `dsh.profile.bundles` and from `dependencies` in the profile's `package.json`.
 2. Delete `<profile>/node_modules/dsh-app-updater`.
 3. Restart DSH; the data directory `%USERPROFILE%\.dsh\dsh-app-updater` can be removed as well.
-
-## 1.3.16 performance (vs. 1.3.15)
-
-- macOS "Update All" is now two-phase, mirroring the Windows path: a concurrent
-  `brew fetch --cask` pre-download stage (concurrency 3, into Homebrew's own download
-  cache) followed by the existing strictly-serial `brew upgrade` / `install --force`
-  loop, so installs hit the cache and only install+verify work remains. Verdicts and
-  success/failure semantics are unchanged.
-- Pre-checks (download-source probe, pkg-sudo detection) moved out of the serial loop
-  and run concurrently; skip messages are preserved verbatim.
-- brew progress lines (`==> Downloading / Installing / Moving…`) are forwarded into the
-  run log (deduplicated) — a multi-minute update is no longer a "0/3 0%" black box.
-- macOS scan runs its three independent stages concurrently (app enumeration, brew
-  triple, cask catalog race); per-stage timing logs added.
-
-## 1.3.15 hardening (vs. 1.3.14)
-
-- Host half now explicitly validates `method === "POST"` on write routes (405 otherwise) and
-  requires a process-local `csrfToken` (delivered by `GET /state.json`, never persisted) in
-  addition to `confirm:true`.
-- Downloads are pre-fetched concurrently into private working directories (no shared-directory
-  diff race); a 4 GiB quota only removes files carrying the plugin's `.dsh-app-updater` sidecar.
-- Post-install verification uses immediate-first + exponential backoff + a total time limit;
-  `unverifiable` is now an explicit result state. Uninstall aborts background tasks.
-- Version parsing follows SemVer `+build`, is case-insensitive on suffixes, and no longer
-  collides in `normalizeVersionKey`. `StringDecoder` and POSIX process-group cancellation were
-  added to the process layer.
-- See `CHANGELOG.md` for the full list and `CONTRACT.md` for the current HTTP contract.
 
 ## Tests
 

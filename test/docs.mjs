@@ -89,6 +89,9 @@ const pkg = JSON.parse(read("package.json"));
 const defaults = (await import("../lib/state.js")).defaultSettings();
 
 const HAS_README = exists("README.md");
+/* README.en.md 是英文镜像：它同样会被 agent 读，同样会漂。历史上它**完全没被校验**，
+   实测已漂：设置表 9 键 vs 代码 15 键、路由表 8 条 vs 实际 10 条。这里把它一并纳管。 */
+const HAS_README_EN = exists("README.en.md");
 const HAS_CONTRACT = exists("CONTRACT.md");
 /* RELEASING.md 可以放在根目录或 docs/（它已下沉到 docs/，因为它只服务发版任务，
    不该占根目录与 agent 上下文）。两处都找，找到就用。 */
@@ -96,6 +99,7 @@ const RELEASING_PATH = ["docs/RELEASING.md", "RELEASING.md"].find(exists) || "do
 const HAS_RELEASING = exists(RELEASING_PATH);
 
 const readme = HAS_README ? read("README.md") : "";
+const readmeEn = HAS_README_EN ? read("README.en.md") : "";
 const contract = HAS_CONTRACT ? read("CONTRACT.md") : "";
 const releasing = HAS_RELEASING ? read(RELEASING_PATH) : "";
 
@@ -226,6 +230,50 @@ if (!HAS_CONTRACT) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 4.5 README.en.md（英文镜像）同样要与代码一致
+ * ------------------------------------------------------------------ */
+group("README.en.md 镜像表");
+
+if (!HAS_README_EN) {
+  skip("README.en.md 不存在，跳过英文镜像表检查");
+} else {
+  /* Settings 表：键集合 + 默认值列 */
+  const enSettingRows = tableRows(readmeEn, (h) => /^##\s+Settings/.test(h));
+  /* 表头行（Key / Default / Meaning）不含反引号，真实键名一律带反引号 —— 用它区分，
+     比按首字母过滤可靠（中文表的表头「键」恰好不是 ASCII 才没暴露这个问题）。 */
+  const enKeys = enSettingRows
+    .filter((r) => /`/.test(r[0] || ""))
+    .map((r) => (r[0] || "").replace(/`/g, "").trim())
+    .filter((k) => /^[a-zA-Z][a-zA-Z0-9]*$/.test(k));
+  const codeKeys = Object.keys(defaults).sort();
+
+  ok(enSettingRows.length > 0, "README.en 有 Settings 表", { rows: enSettingRows.length });
+  ok([...enKeys].sort().join() === codeKeys.join(), "README.en Settings 表键集合 == defaultSettings()", {
+    missingFromDoc: codeKeys.filter((k) => !enKeys.includes(k)),
+    staleInDoc: enKeys.filter((k) => !codeKeys.includes(k)),
+  });
+
+  /* HTTP API 表：与真实注册路由一致 */
+  const enApiRows = tableRows(readmeEn, (h) => /HTTP API/i.test(h));
+  const enRoutes = enApiRows
+    .filter((r) => /^(GET|POST)$/.test(r[0]))
+    .map((r) => `${r[0]} ${(r[1] || "").replace(/`/g, "")}`)
+    .sort();
+  const idxSrc = read("lib/index.js");
+  const realReg = [...idxSrc.matchAll(/register\("([^"]+)"/g)].map((m) => `/dsh-app-updater${m[1]}`);
+  const WR = ["/scan", "/update", "/cancel", "/settings", "/open-downloads", "/self-update"];
+  const realR = realReg
+    .map((p) => `${WR.includes(p.replace("/dsh-app-updater", "")) ? "POST" : "GET"} ${p}`)
+    .sort();
+
+  ok(enApiRows.length > 0, "README.en 有 HTTP API 表", { rows: enApiRows.length });
+  ok(enRoutes.join() === realR.join(), "README.en HTTP API 表与 index.js 逐条相同", {
+    missingFromDoc: realR.filter((r) => !enRoutes.includes(r)),
+    staleInDoc: enRoutes.filter((r) => !realR.includes(r)),
+  });
+}
+
+/* ------------------------------------------------------------------ *
  * 5. 版本一致性（无论文档是否齐全都要查）
  * ------------------------------------------------------------------ */
 group("版本一致性");
@@ -257,7 +305,7 @@ ok(badPins.length === 0, "文档里可复制的安装命令 pin 的版本都真�
  * ------------------------------------------------------------------ */
 group("文档引用的路径");
 
-const presentDocs = ["README.md", "CONTRACT.md", RELEASING_PATH].filter(exists);
+const presentDocs = ["README.md", "README.en.md", "CONTRACT.md", RELEASING_PATH].filter(exists);
 const missingPaths = [];
 for (const doc of presentDocs) {
   for (const m of read(doc).matchAll(/`(lib\/[a-z-]+\.js|test\/[a-z-]+\.mjs|\.github\/workflows\/[a-z-]+\.yml)`/g)) {
@@ -326,6 +374,7 @@ group("文档体积预算");
  */
 const DOC_BUDGET = {
   "README.md": 31500,
+  "README.en.md": 19500,
   "CONTRACT.md": 16500,
   [RELEASING_PATH]: 10000,
 };

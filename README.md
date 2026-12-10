@@ -345,12 +345,13 @@ curl -X POST -H "Content-Type: application/json" \
 
 ## 依赖
 
-- **Windows**：`winget.exe`（Microsoft「应用安装程序 / App Installer」）。没装 winget 时插件仍能列出注册表里的应用，但无法判断是否有新版本。
-- **macOS**：无需额外依赖即可**列出**应用（直接读 `/Applications` 等目录里的 `.app`）；要判断并执行更新需要 `brew`（[Homebrew](https://brew.sh)）。没装 Homebrew 时会照常列出应用，并说明「安装 Homebrew 后可一键升级 cask 应用」。
-  cask 目录（19 MB）走**官方 + 清华 TUNA / 中科大 USTC 并发竞速**（阿里云镜像是过期快照、
-  会把「有更新」静默说成「已是最新」，1.3.4 起已剔除），单地址限时 60 秒，
-  全部失败时回退 30 天内的过期缓存；抓不到目录会在界面上给出红色警告横幅，而不是假装「无更新」。
-- 不需要任何第三方 npm 依赖；宿主半身只用 Node 内置模块，浏览器半身只用宿主提供的 `react`。
+- **Windows**：`winget.exe`（App Installer）。没装时仍能列出注册表应用，但无法判断版本。
+- **macOS**：列出应用不需要任何依赖（读 `/Applications` 下的 `.app`）；判断并执行更新需要
+  `brew`。没装 Homebrew 时照常列出，并说明「安装后可一键升级 cask 应用」。
+- **cask 目录为什么三源竞速**：阿里云镜像是过期快照，会把「有更新」静默说成「已是最新」
+  （1.3.4 起剔除）。故走官方 + 清华 TUNA + 中科大 USTC 并发竞速，单地址限时 60 秒，
+  全失败时回退 30 天内的过期缓存；一个都抓不到就在界面出红色横幅，**不假装「无更新」**。
+- 无第三方 npm 依赖：宿主半身只用 Node 内置模块，浏览器半身只用宿主提供的 `react`。
 
 ## 接口（宿主半身）
 
@@ -364,7 +365,7 @@ curl -X POST -H "Content-Type: application/json" \
 | POST | `/dsh-app-updater/update` | `{confirm:true, ids:[...]}` 开始更新队列 |
 | POST | `/dsh-app-updater/cancel` | `{confirm:true, target:"scan"\|"update"\|"all"}` 取消未开始项 |
 | POST | `/dsh-app-updater/settings` | `{confirm:true, settings:{...}}` |
-| POST | `/dsh-app-updater/open-downloads` | `{confirm:true}` 打开下载目录 |
+| POST | `/dsh-app-updater/open-downloads` | `{confirm:true}` 打开下载目录（**仅 Windows 真的打开**；macOS 返回 `ok:false`，靠 `exists` 判断目录在不在） |
 | POST | `/dsh-app-updater/self-update` | `{confirm:true, target:"<版本>"}` 把插件自身升到指定版本 |
 
 > 写接口（`POST` 那六条）除 `confirm:true` 外还必须带 `GET /state.json` 下发的 `csrfToken`，
@@ -468,6 +469,10 @@ Edge 走它自带的更新服务：winget 目录里的 `Microsoft.Edge` 是企�
 | `CONTRACT.md` | 宿主 ↔ 客户端接口契约 |
 | `test/unit.mjs` | 解析器 / 版本 / 清单 / 准入闸门单测（项数以 `npm test` 输出为准） |
 | `test/render.mjs` | 前端渲染与交互自测（项数以 `npm test` 输出为准） |
-| `test/harness.mjs` | 宿主路由端到端 harness（假 ctx + 真 HTTP） |
+| `test/deny.mjs` | 逐路由验证默认拒绝 + CSRF / method 闸门 |
+| `test/contract.mjs` | 契约的可执行版：路由 / 写闸门 / settings / reason 枚举 / 包元数据 |
+| `test/docs.mjs` | 文档与代码一致性（含本表的双向校验） |
+| `test/harness.mjs` | 宿主路由端到端 harness（假 ctx + 真 HTTP，不计分） |
+| `test/repro-*.mjs` | 历史事故的最小复现脚本（非计分，留作回归样本） |
 | `icon.svg` | 插件图标 |
 | `LICENSE` `CHANGELOG.md` `README.en.md` | MIT 许可证、更新日志、英文说明 |

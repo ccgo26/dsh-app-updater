@@ -432,6 +432,25 @@ ok(badKinds.length === 0, "item.kind 取值域 ⊆ {null, cask, app}（exe/msi/m
 ok(/installerType/.test(engineSource), "engine.js 里存在独立的 installerType 字段");
 
 /* ------------------------------------------------------------------ *
+ * 8.5 平台差异：哪些路由只在某个平台真有作用
+ * ------------------------------------------------------------------ */
+group("平台差异");
+
+/**
+ * 文档曾把「打开下载目录」写成通用能力，实际 `openFolder` 只在 win32 执行，
+ * macOS 恒返回 `ok:false`。这类「平台差异被文档抹平」的错误，读者会以为是 bug。
+ * 这里把平台分支钉住，改实现时若丢了 win32 判断会红。
+ */
+const indexSrcForPlatform = readFileSync(join(here, "..", "lib", "index.js"), "utf8")
+const openDownloadsImpl = indexSrcForPlatform.slice(indexSrcForPlatform.indexOf('register("/open-downloads"'));
+const openBody = openDownloadsImpl.slice(0, openDownloadsImpl.indexOf("});", 600));
+ok(
+  /process\.platform\s*===\s*"win32"/.test(openBody),
+  "open-downloads 有显式 win32 判定（其它平台不假装打开成功）"
+);
+ok(/exists:\s*existsSync\(dir\)/.test(openBody), "open-downloads 回带 exists，供非 Windows 判断目录是否存在");
+
+/* ------------------------------------------------------------------ *
  * 9. 测试隔离：测试绝不能碰调用者的真实 DSH_HOME
  * ------------------------------------------------------------------ */
 group("测试隔离");
