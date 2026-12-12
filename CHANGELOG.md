@@ -59,6 +59,24 @@ error: profile "desktop" is managed exclusively by the Electron application
 但绕不过语义。仓库零依赖，判定器用 `lib/version.js` 的比较原语实现，
 并已与真实 `semver` 的 `includePrerelease` 结果逐条交叉验证（19 个版本，0 处不一致）。
 
+### 修复：CI 在 Linux 上一直红着的那条断言
+
+`platformFamily()` 的断言假设 CI 跑在 Windows/macOS：
+
+```js
+ok(fam === realFamily, "platformFamily() 用真实平台而非陈旧 env");
+```
+
+但 CI 是 `ubuntu-latest`，`platformFamily("linux")` 按设计返回 `other`，
+此时实现会**故意**回落到 `state.json` 里的 env（这正是它注释里写明的约定）。
+于是这条在 Linux 上恒失败 —— 而本机是 macOS，永远看不到。
+
+不是实现错，是断言漏了 `other` 这一支。改成按真实平台分三支断言：
+`windows` / `macos` 忽略陈旧 env、`other` 按约定回落，
+并用注入 `process.platform` 的方式在本机逐个验证过（三个分支全过）。
+
+这一条与本次适配无关，但它挡着发版：`release.yml` 的第一道闸就是 `npm test`。
+
 ## [1.5.3] — 2026-12-08
 
 ### 修复：纯构建号型 cask 被永久误报「有新版本」，点更新后又误报「更新未生效」

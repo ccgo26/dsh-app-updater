@@ -899,13 +899,24 @@ group("1.3.8 回归：平台归属只认真实平台（防陈旧 env 误删本�
   s.state = { ...s.state, env: { family: "macos", platform: "darwin" }, settings: { ...defaultSettings() } };
   const fam = s.platformFamily();
   const realFamily = platformFamily(process.platform);
-  ok(fam === realFamily, "platformFamily() 用真实平台而非陈旧 env", { fam, realFamily });
+  /* 只有「真实平台可判断」时，才该忽略陈旧 env。在 linux 上 platformFamily()
+     本就返回 other（设计如此：认不出就是 other），此时按注释约定回落到 env。
+     CI 跑在 ubuntu-latest，这条断言原先隐含假设 CI 在 win32/darwin，
+     于是一直红 —— 不是实现错，是断言漏掉了 other 这一支。 */
+  if (realFamily === "other") {
+    ok(fam === "macos", "真实平台不可判断时，按约定回落到 state.json 的 env", { fam, realFamily });
+  } else {
+    ok(fam === realFamily, "platformFamily() 用真实平台而非陈旧 env", { fam, realFamily });
+  }
   s.pruneForeignSettings();
   if (realFamily === "windows") {
     ok(s.state.settings.includeRegistryOnly === true, "Windows 上 includeRegistryOnly 不被误删", s.state.settings.includeRegistryOnly);
     ok(s.state.settings.autoElevate === true, "Windows 上 autoElevate 不被误删");
-  } else {
+  } else if (realFamily === "macos") {
     ok(s.state.settings.includeUnmanagedApps === true, "macOS 上 includeUnmanagedApps 不被误删");
+  } else {
+    /* linux 等 other：跟随 env 的 macos，同样不该误删 macOS 专属键 */
+    ok(s.state.settings.includeUnmanagedApps === true, "真实平台不可判断时按 env 保留 macOS 键");
   }
 }
 
