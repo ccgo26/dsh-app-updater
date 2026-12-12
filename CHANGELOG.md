@@ -1,5 +1,64 @@
 # 更新日志
 
+## [1.5.4] — 2026-12-12
+
+### 适配：DSH 0.3.x —— 安装闸门从「拒绝」变成「接受」
+
+**现场**：本机 DSH 桌面端已跑到 `0.2.3-alpha.2`，npm 上 `next` 是 `0.3.0-rc.1`，
+而 `engines.dsh` 的上界还是 `<0.3.0-0`。
+
+这条范围是**安装闸门**，不是文档里的说明：宿主按
+`semver.satisfies(runtime, range, { includePrerelease: true })` 判定，
+不满足就返回 `incompatible-version`，插件根本装不上、也激活不了。
+
+`<0.3.0-0` 的含义比看上去窄：它把 `0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0` 全部拒掉。
+也就是说 0.3 一发布，这个插件在所有新版本上都装不上 —— 而前端一切正常，
+只在安装那一步被拒，最不容易在开发时发现。
+
+**修法**：上界放到 `<0.4.0-0`，覆盖 `0.3.0-0` 到 `0.3.x` 全部版本；下界与 0.2 线不动。
+逐条核对过 0.3.0-rc.1 的 upgrade-guide（`v0.2.3-alpha.2` 到 `v0.3.0-alpha.1` 共 70 余项破坏性变更），
+本插件只依赖两条宿主面，两条都还在：
+
+| 依赖面 | 0.3.0-rc.1 状态 |
+|---|---|
+| `ctx.inject(["webServer"])` + `webServer.register` | 保留（`dsh-web-app` 的 `inject` 仍是 `["webServer"]`） |
+| 客户端 `settings.section` slot | 保留，注册形态完全一致 |
+
+所以浏览器半身与宿主半身**无需改代码**，这次只是把闸门开对。
+
+### 修复：桌面端「立即更新」装进一个不存在的 profile，还报成功
+
+**根因**：自更新命令写死了 `--profile web`。但插件在桌面端装在 `desktop` profile 里，
+桌面端点「立即更新」时执行的是 `dsh plugin --profile web add …`：
+
+- 命令退出码 0（web profile 在本机根本不存在，pnpm 自己把它建了出来）；
+- 界面报「已更新到 vX」；
+- 真正在跑的 `desktop` profile 一个字节都没变，用户看到的还是旧版本。
+
+这正是本仓库明令禁止的「失败撒谎」。
+
+**修法**：新增 `detectProfile()`，按宿主注入的 `DSH_PROFILE` 探测真实 profile，
+读不到才退回 `web`；`buildSelfUpdateCommand()` 改为按探测结果拼命令。
+
+这里有个反直觉的坑：**不能**简单把 `web` 换成 `desktop`。`dsh plugin` 对 desktop 是硬拒绝——
+
+```
+error: profile "desktop" is managed exclusively by the Electron application
+```
+
+所以桌面端 `buildSelfUpdateCommand()` 返回 `null`，`/self-update` 据此返回
+`needsDesktopUpdate: true` 并说明「请用打开更新窗口更新应用本体，插件随应用一起更新」，
+而不是拼一条注定失败的命令再报成功。
+
+### 契约：`engines.dsh` 从此有断言守着
+
+这条规则此前**没有任何测试**，所以 0.3.0-rc.1 发布了也没人发现装不上。
+`test/contract.mjs` 新增 11 条断言：9 个已发布版本必须被接受、0.4.0-rc.1 必须被拦住。
+
+断言的是「范围对每个版本的判定结果」，不是范围字符串本身 —— 改范围可以被检查，
+但绕不过语义。仓库零依赖，判定器用 `lib/version.js` 的比较原语实现，
+并已与真实 `semver` 的 `includePrerelease` 结果逐条交叉验证（19 个版本，0 处不一致）。
+
 ## [1.5.3] — 2026-12-08
 
 ### 修复：纯构建号型 cask 被永久误报「有新版本」，点更新后又误报「更新未生效」

@@ -73,6 +73,9 @@ import {
   isSafeVersionArg,
   buildSelfUpdateCommand,
   findDshCli,
+  detectProfile,
+  isDesktopProfile,
+  SELF_UPDATE_PROFILE,
   REGISTRY_LATEST_URL,
 } from "../lib/plugin-version.js";
 import { settingAppliesTo, Store, defaultSettings, defaultState } from "../lib/state.js";
@@ -1790,11 +1793,38 @@ console.log("\n1.4.0 版本信息 / 更新判断");
   ok(isSafeVersionArg("1.4.0") && isSafeVersionArg("1.4.0-beta.2"), "合法版本参数");
   ok(!isSafeVersionArg("1.4.0; rm -rf /") && !isSafeVersionArg("$(whoami)") && !isSafeVersionArg(""), "挡住命令注入");
 
-  const cmd = buildSelfUpdateCommand("1.5.0", "/opt/homebrew/bin/dsh");
+  const cmd = buildSelfUpdateCommand("1.5.0", "/opt/homebrew/bin/dsh", "web");
   ok(cmd && cmd.exe === "/opt/homebrew/bin/dsh", "自更新命令构造：可执行文件");
   ok(cmd && cmd.args.join(" ") === "plugin --profile web add dsh-app-updater@1.5.0", "自更新命令参数数组（不经 shell）", cmd && cmd.args);
   ok(buildSelfUpdateCommand("1.5.0; rm", "/opt/homebrew/bin/dsh") === null, "非法版本不构造命令");
   ok(buildSelfUpdateCommand("1.5.0", "") === null, "缺 dsh 路径不构造命令");
+
+  /* 1.5.4：自更新曾把 profile 写死成 web，而插件在桌面端装在 desktop profile 里。
+     桌面端点「立即更新」会把包装进一个本机不存在的 web profile，命令退出 0、
+     界面报成功，真正在跑的 desktop profile 毫无变化 —— 这是「失败撒谎」。
+     但 desktop 又不能简单改成 --profile desktop：CLI 对它硬拒绝
+     （rejectElectronProfile: "managed exclusively by the Electron application"），
+     所以桌面端必须返回 null，由调用方给出「走应用自带更新窗口」的指引。 */
+  const webCmd = buildSelfUpdateCommand("1.6.0", "/usr/local/bin/dsh", "web");
+  ok(
+    webCmd && webCmd.args.join(" ") === "plugin --profile web add dsh-app-updater@1.6.0",
+    "显式 profile 时命令装进该 profile",
+    webCmd && webCmd.args
+  );
+  ok(webCmd && webCmd.profile === "web", "返回值带上实际 profile（界面可据实提示）");
+  ok(
+    buildSelfUpdateCommand("1.6.0", "/usr/local/bin/dsh", "desktop") === null,
+    "desktop profile 不构造命令（dsh plugin 对它硬拒绝，构造了必失败）"
+  );
+  ok(isDesktopProfile("desktop") && isDesktopProfile(" Desktop "), "isDesktopProfile 识别 desktop");
+  ok(!isDesktopProfile("web") && !isDesktopProfile(""), "isDesktopProfile 不误判 web");
+  ok(buildSelfUpdateCommand("1.6.0", "/x/dsh", "web; rm -rf /") === null, "非法 profile 不构造命令");
+  ok(buildSelfUpdateCommand("1.6.0", "/x/dsh", "../etc") === null, "profile 不许带路径分隔符");
+
+  ok(detectProfile({ DSH_PROFILE: "desktop" }) === "desktop", "从 DSH_PROFILE 探测到 desktop");
+  ok(detectProfile({ DSH_PROFILE: "  web  " }) === "web", "探测会 trim");
+  ok(detectProfile({}) === SELF_UPDATE_PROFILE, "没有 DSH_PROFILE 时退回 web");
+  ok(detectProfile({ DSH_PROFILE: "bad profile" }) === SELF_UPDATE_PROFILE, "非法 profile 名退回 web");
 
   ok(findDshCli({ env: { PATH: "" }, exists: () => false }) === "", "PATH 找不到 dsh 返回空串");
   /* 1.4.3：原测试写死 POSIX 的 dsh 与 "/x/y/dsh" 全等，但 findDshCli 在

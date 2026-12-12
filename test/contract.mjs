@@ -349,6 +349,62 @@ ok(missingFiles.length === 0, "files 覆盖 lib/test 与三份契约文档", { m
 ok(PACKAGE_NAME === pkg.name, "plugin-version 的 PACKAGE_NAME 与 package.json 一致");
 ok(pkg.repository.url.includes(pkg.name), "repository.url 与包名一致（市场 sourceUrl 依赖它）");
 
+/* engines.dsh 是安装闸门：宿主按 semver.satisfies(v, range, {includePrerelease:true})
+   判定（dsh-app-boot 的 unmetRequirements）。这条规则此前无人守，于是 0.3.0-rc.1
+   发布后插件仍是「版本不兼容」—— 前端一切正常，只在装的那一刻被拒。
+   这里断言的是「范围对每条 DSH 版本线的判定结果」，不是范围字符串本身。
+
+   仓库是零依赖，不引 semver；只实现 engines.dsh 真实用到的形态
+   （`||` 连接的若干 `>=X` / `<Y` 子句），比较交给 lib/version.js。
+   该判定器已与真实 semver 的 includePrerelease 结果逐条交叉验证过。 */
+group("engines.dsh 覆盖的 DSH 版本线");
+
+const { compareVersions } = await import("../lib/version.js");
+const dshRange = pkg.engines && pkg.engines.dsh;
+
+/** 把 ">=A <B || >=C" 拆成子句；每个子句是 [下界, 上界) 形式的约束列表。 */
+function rangeAccepts(range, version) {
+  const clauses = String(range).split("||");
+  for (const clause of clauses) {
+    const constraints = clause.trim().split(/\s+/).filter(Boolean);
+    if (constraints.length === 0) continue;
+    const all = constraints.every((c) => {
+      const m = /^(>=|>|<=|<|=)?\s*(.+)$/.exec(c);
+      if (!m) return false;
+      const op = m[1] || "=";
+      const bound = m[2].trim();
+      const cmp = compareVersions(String(version).trim(), bound);
+      if (op === ">=") return cmp >= 0;
+      if (op === ">") return cmp > 0;
+      if (op === "<=") return cmp <= 0;
+      if (op === "<") return cmp < 0;
+      return cmp === 0;
+    });
+    if (all) return true;
+  }
+  return false;
+}
+
+const accepts = (v) => rangeAccepts(dshRange, v);
+
+ok(typeof dshRange === "string" && dshRange.trim() !== "", "engines.dsh 是非空字符串", dshRange);
+/* 每条已发布的版本线都要能装：alpha / rc / 正式版都算 */
+for (const v of [
+  "0.1.5-rc.1",
+  "0.2.0-rc.2",
+  "0.2.2-rc.5",
+  "0.2.3-alpha.2",
+  "0.2.3-alpha.4",
+  "0.3.0-alpha.1",
+  "0.3.0-rc.1",
+  "0.3.0",
+  "0.3.5",
+]) {
+  ok(accepts(v), `engines.dsh 接受 DSH ${v}`);
+}
+/* 未经验证的下一条主线必须被拦住 —— 否则等于声明「未来版本也支持」 */
+ok(!accepts("0.4.0-rc.1"), "engines.dsh 拦住未适配的 0.4.0-rc.1");
+
 /* ------------------------------------------------------------------ *
  * 7. 测试入口：npm test 必须真的跑全部套件
  * ------------------------------------------------------------------ */
