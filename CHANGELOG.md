@@ -75,7 +75,13 @@ ok(fam === realFamily, "platformFamily() 用真实平台而非陈旧 env");
 `windows` / `macos` 忽略陈旧 env、`other` 按约定回落，
 并用注入 `process.platform` 的方式在本机逐个验证过（三个分支全过）。
 
-这一条与本次适配无关，但它挡着发版：`release.yml` 的第一道闸就是 `npm test`。
+同一类问题还有第二处：`test/deny.mjs` 用 `/scan` 当载体验「过了 CSRF 闸门后写请求被接受」，
+而 `/scan` 前面还有 `platformGuard`，Linux 上先被拒：
+`当前系统 linux 暂不支持（本插件面向 Windows 与 macOS）`。
+它验的是 CSRF 语义，不该夹带平台假设 —— 改用 `/cancel`（同属写接口、同样过闸门、与平台无关），
+语义不变，并在模拟 `process.platform = "linux"` 下实跑确认 28/28 通过。
+
+这两条都与本次适配无关，但它们挡着发版：`release.yml` 的第一道闸就是 `npm test`。
 
 ## [1.5.3] — 2026-12-08
 

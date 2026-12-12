@@ -159,10 +159,15 @@ const noCsrf = await (await fetch(legacyBase + "/dsh-app-updater/scan", {
   body: JSON.stringify({ confirm: true }),
 })).json();
 ok(noCsrf && noCsrf.ok === false && /CSRF/.test(String(noCsrf.error)), "写接口缺少 csrfToken → 403");
-const withCsrf = await (await fetch(legacyBase + "/dsh-app-updater/scan", {
+/* 这条断言要验的是「过了 CSRF 闸门后写请求被接受」，不是「scan 能跑」。
+   原来拿 /scan 当载体，在 Linux 上会被 platformGuard 先拒掉（本插件只面向
+   Windows/macOS），于是 CI 恒红而本机永远看不到。
+   改用 /cancel：同属写接口、同样要过 CSRF 闸门，但与平台无关，
+   验的语义不变且不夹带平台假设。 */
+const withCsrf = await (await fetch(legacyBase + "/dsh-app-updater/cancel", {
   method: "POST",
   headers: { "content-type": "application/json" },
-  body: JSON.stringify({ confirm: true, csrfToken: csrfState.csrfToken, force: true }),
+  body: JSON.stringify({ confirm: true, csrfToken: csrfState.csrfToken, target: "all" }),
 })).json();
 ok(withCsrf && withCsrf.ok === true, "带正确 csrfToken 的写请求被接受", withCsrf);
 const wrongMethod = await (await fetch(legacyBase + "/dsh-app-updater/scan", { method: "GET" })).json();
