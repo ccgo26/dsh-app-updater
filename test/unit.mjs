@@ -52,6 +52,8 @@ import {
   isSameOrNewerThan,
   isBuildOnlyVersion,
   sameCaskVersion,
+  caskVersionIsNewer,
+  caskMainIsNewer,
 } from "../lib/macos.js";
 import {
   parseAppUpdateYml,
@@ -328,6 +330,22 @@ ok(versions.size === 2, "无版本的行被忽略", versions.size);
 const outdated = parseBrewOutdated(JSON.stringify({ casks: [{ name: "visual-studio-code", current_version: "1.95.0" }, { name: "iterm2", current_version: "3.5.10" }] }));
 ok(outdated.get("visual-studio-code") === "1.95.0" && outdated.get("iterm2") === "3.5.10", "解析可升级 cask", [...outdated]);
 ok(parseBrewOutdated("not json").size === 0, "坏 JSON 不抛错");
+
+/* 1.5.5：兼容 Homebrew 换过的字段形态，并且**不**为读不懂的条目塞空串。
+   真实输出形态（brew 7.0.21 实测）：
+     {"casks":[{"name":"awesun","installed_versions":[...],"current_version":"16.8.0.34767"}]}
+   老形态用 current_versions 数组。读不到目标版本的条目过去会写进一个空串，
+   让 `outdated.has(token)` 为真但版本为空 —— 既不算更新也不报警的幽灵状态。 */
+const outdatedReal = parseBrewOutdated(JSON.stringify({
+  casks: [
+    { name: "awesun", installed_versions: ["16.6.0.32198"], current_version: "16.8.0.34767" },
+    { name: "legacy", installed_versions: ["1.0"], current_versions: ["2.0"] },
+    { name: "noversion", installed_versions: ["1.0"], current_version: null },
+  ],
+}));
+ok(outdatedReal.get("awesun") === "16.8.0.34767", "读取 current_version（真实字段名）", [...outdatedReal]);
+ok(outdatedReal.get("legacy") === "2.0", "兼容老字段 current_versions 数组");
+ok(!outdatedReal.has("noversion"), "读不到目标版本时不写空串条目（不制造幽灵状态）", [...outdatedReal]);
 /*
  * findBrew 的不变量：只返回**真实存在**的 brew 文件。
  *
@@ -1161,6 +1179,24 @@ group("1.3.9 fetchLatestFromSource / checkAppUpdateSources");
 
   const empty = await checkAppUpdateSources([], {});
   ok(empty.size === 0, "空输入直接返回，不开并发", empty.size);
+
+  /* 1.5.5：收尾日志必须把三类结果分开说。
+     现场：本机 36 个非 Homebrew 应用里只有 4 个真带更新源，旧日志写成
+     「已查询 0/36」，看起来像「官网源全挂了」，用户无法判断到底哪一环坏了。 */
+  const logs = [];
+  await checkAppUpdateSources(targets, {
+    readSourceImpl,
+    fetchLatestImpl,
+    log: (level, text) => logs.push([level, String(text)]),
+  });
+  const summary = logs.map((x) => x[1]).find((t) => /官网更新源：/.test(t)) || "";
+  ok(/没有自带更新源/.test(summary), "收尾日志区分「没有自带更新源」这一类", summary);
+  ok(/有源但读取失败/.test(summary), "收尾日志区分「有源但读取失败」这一类", summary);
+  ok(/查到官网版本/.test(summary), "收尾日志区分「查到官网版本」这一类", summary);
+  ok(
+    logs.some((x) => x[0] === "warn" && /读取失败/.test(x[1])),
+    "存在读取失败时给出 warn（不让失败伪装成「没源」）",
+  );
 }
 
 group("1.3.9 buildMacosItems：非 Homebrew 应用也能显示官网最新版本");
@@ -1340,6 +1376,9 @@ group("1.3.13 cask 版本串含构建号：不得把「已是最新」误报成�
      而磁盘的 CFBundleShortVersionString 只有主版本 —— 直接 isNewer 会把构建号
      当成新版本号，导致 8 个**已经是最新**的应用反复被提示「有新版本」，
      点下去装完还是老样子。下表左=cask，中=磁盘 short，右=磁盘 bundle。 */
+  /* 1.5.5：调用方式必须与生产一致 —— 生产把磁盘事实（short + bundle）一起传进去，
+     让 splitCaskVersion 用事实反推哪一段是构建号，而不是靠字符串形状猜。
+     旧断言不传 installed，等于在测「没有事实时的退化启发式」，与线上路径不同。 */
   const SAME = [
     ["2.189.0.55910", "2.189.0", "55910"],        // QQLive
     ["3.47.2.407,8f792a0af699fd29e5a7f6b461a4c2ee", "3.47.2", "407"], // 腾讯会议
@@ -1350,8 +1389,9 @@ group("1.3.13 cask 版本串含构建号：不得把「已是最新」误报成�
     ["5.9.4.42593613-fa0a0901", "5.9.4", "5.9.4"], // WorkBuddy AI
   ];
   for (const [cask, short, build] of SAME) {
-    const target = splitCaskVersion(cask);
-    const same = isSameOrNewerThan({ target, installed: { version: short, bundleVersion: build } });
+    const installed = { version: short, bundleVersion: build };
+    const target = splitCaskVersion(cask, installed);
+    const same = isSameOrNewerThan({ target, installed });
     ok(same === true, `已是最新：${cask} vs 磁盘 ${short}/${build}`, { target, same });
   }
 
@@ -1363,8 +1403,9 @@ group("1.3.13 cask 版本串含构建号：不得把「已是最新」误报成�
     ["3.7.0,452316191", "3.5.1", "351"], // 汽水音乐
   ];
   for (const [cask, short, build] of NEWER) {
-    const target = splitCaskVersion(cask);
-    const same = isSameOrNewerThan({ target, installed: { version: short, bundleVersion: build } });
+    const installed = { version: short, bundleVersion: build };
+    const target = splitCaskVersion(cask, installed);
+    const same = isSameOrNewerThan({ target, installed });
     ok(same === false, `真有更新：${cask} vs 磁盘 ${short}/${build} 必须判为需要更新`, { target, same });
   }
 
@@ -1442,6 +1483,53 @@ group("状态：CSRF token 不落盘 / 损坏备份 / 写盘失败可观测");
   const idxSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/index.js"), "utf8");
   ok(/csrfToken !== store\.csrfToken/.test(idxSrc), "宿主写闸门校验 csrfToken");
   ok(/settingAppliesTo\(key, env\.family\)/.test(idxSrc), "下发 state 前再裁一次平台专属设置");
+
+  /* 1.5.5：未声明的残留键必须在 load 时被丢掉。
+     现场：真实 ~/.dsh/dsh-app-updater/state.json 里躺着测试专用的
+     checkUpdateTimeoutMs，updateSettings 会拒绝新写入，但**已经在文件里的**
+    谁都不清 —— 于是它被 /state.json 原样回传给前端，界面/文档都看不出它做什么。 */
+  ok(/droppedUnknown/.test(src), "load() 会统计并丢弃未声明的设置键");
+  ok(/未声明的设置键/.test(src), "丢弃时留下一条可查的日志，不静默消失");
+
+  /* 行为级验证：真写一份带残留键的 state.json，走完整 load()，确认被清掉。 */
+  const probeHome = mkdtempSync(join(tmpdir(), "dsh-appupd-prune-"));
+  const prevHome = process.env.DSH_HOME;
+  try {
+    mkdirSync(join(probeHome, "dsh-app-updater"), { recursive: true });
+    writeFileSync(
+      join(probeHome, "dsh-app-updater", "state.json"),
+      JSON.stringify({
+        version: 2,
+        settings: {
+          keepInstallers: true,
+          includeStoreApps: true,
+          /* 未声明：历史测试遗留 */
+          checkUpdateTimeoutMs: 3000,
+          /* 未声明且从未存在过 */
+          totallyMadeUpKey: "x",
+        },
+        scan: {}, update: {}, apps: {}, log: [],
+      }),
+      "utf8",
+    );
+    process.env.DSH_HOME = probeHome;
+    /* 重新 import 才能让 dataDir() 读到新的 DSH_HOME：dataDir 在调用时读 env，
+       而 Store.statePath 是 getter，所以同一份模块也能拿到新路径。 */
+    const { Store: ProbeStore, defaultSettings: probeDefaults } = await import("../lib/state.js");
+    const probe = new ProbeStore();
+    await probe.load();
+    const leftover = Object.keys(probe.state.settings).filter((k) => !(k in probeDefaults()));
+    ok(leftover.length === 0, "load() 后 state.settings 里没有未声明的残留键", { leftover });
+    ok(probe.state.settings.checkUpdateTimeoutMs === undefined, "checkUpdateTimeoutMs 这种测试遗留键被清掉");
+    ok(probe.state.settings.keepInstallers === true, "已声明的键不受清理影响");
+    ok(
+      (probe.state.log || []).some((l) => /未声明的设置键/.test(String(l && l.text || ""))),
+      "清理动作留下可查日志",
+    );
+  } finally {
+    process.env.DSH_HOME = prevHome;
+    rmSync(probeHome, { recursive: true, force: true });
+  }
 }
 
 group("宿主半身：method / cancel target / downloadDir / 卸载");
@@ -2825,6 +2913,108 @@ group("数值型设置的类型");
   const mixed = st.updateSettings({ dryRun: true, downloadDir: "/tmp/x" });
   ok(mixed.dryRun === true && typeof mixed.dryRun === "boolean", "布尔键仍是 boolean");
   ok(mixed.downloadDir === "/tmp/x" && typeof mixed.downloadDir === "string", "字符串键仍是 string");
+}
+
+group("1.5.5：带逗号 cask 版本不得被切短主版本（「检测不到可用更新」根因）");
+{
+  /* 现场：全目录 7924 个 cask 里 833 个带逗号，其中 **423 个**被旧实现的
+     `hasTrailingHash`（`/,\d+$/`）启发式切错主版本。切短后的 short 比磁盘主版本
+     「更小」，isSameOrNewerThan 于是走进「磁盘主版本更新 → 无需更新」分支，
+     真实更新被静默吞掉 —— 这正是「检测不到可用更新」的根因。
+
+     下表全部取自本机真实数据：左=cask version，中=磁盘 short，右=磁盘 bundle。 */
+
+  /* ① 切分本身：逗号前的部分必须整体留在主版本里 */
+  const SHORT_CASES = [
+    ["9.0.15,60835758", "9.0.10", "60036656", "9.0.15", "钉钉"],
+    ["12.1.30313,0024.31300027", "12.1.29697", "29697", "12.1.30313", "WPS"],
+    ["3.9.0,573639681", "3.9.0", "1877", "3.9.0", "汽水音乐"],
+    ["0.1.6425", "0.1.3305", "0.1.3305", "0.1.6425", "magpie"],
+    ["4.2.1.98,270690", "4.2.1", "270604", "4.2.1.98", "微信"],
+  ];
+  for (const [cask, dv, db, wantShort, name] of SHORT_CASES) {
+    const got = splitCaskVersion(cask, { version: dv, bundleVersion: db });
+    ok(got.short === wantShort, `${name}：${cask} 的主版本必须是 ${wantShort}`, { got, cask, dv, db });
+  }
+
+  /* ② 判定：这些应用磁盘上确实旧，必须报「有更新」 */
+  const MUST_UPDATE = [
+    ["9.0.15,60835758", "9.0.10", "60036656", "钉钉 9.0.10 → 9.0.15"],
+    ["12.1.30313,0024.31300027", "12.1.29697", "29697", "WPS 29697 → 30313"],
+    ["0.1.6425", "0.1.3305", "0.1.3305", "magpie 3305 → 6425"],
+    ["4.2.1.98,270690", "4.2.1", "270604", "微信 4.2.1.9 → 4.2.1.98（第 4 段是真升级）"],
+    ["162.0", "161.0.1", "16126.11.30", "Firefox 161.0.1 → 162.0"],
+  ];
+  for (const [cask, dv, db, label] of MUST_UPDATE) {
+    const installed = { version: dv, bundleVersion: db };
+    const target = splitCaskVersion(cask, installed);
+    const same = isSameOrNewerThan({ target, installed });
+    ok(same === false, `${label} 必须判为需要更新（修复前被静默吞掉）`, { cask, target, same });
+  }
+
+  /* ③ 反向守卫：已是最新的不能被修成「永远有更新」 */
+  const MUST_STAY = [
+    ["2.189.0.55910", "2.189.0", "55910", "QQLive：构建号相同"],
+    ["3.47.2.407,8f792a", "3.47.2", "407", "腾讯会议：构建号相同"],
+    ["5.0.16.95149", "5.0.16", "95149", "企业微信：构建号相同"],
+    ["1.5.2", "1.5.2", "184", "IINA：无构建号"],
+  ];
+  for (const [cask, dv, db, label] of MUST_STAY) {
+    const installed = { version: dv, bundleVersion: db };
+    const target = splitCaskVersion(cask, installed);
+    const same = isSameOrNewerThan({ target, installed });
+    ok(same === true, `${label} 必须保持「已是最新」`, { cask, target, same });
+  }
+
+  /* ④ Firefox 的 `162.0` vs bundle `16126.11.30` 曾被 endsWith('0') 判成已最新：
+     单字符末段绝不能拿来和磁盘 bundle 做后缀匹配。 */
+  ok(
+    splitCaskVersion("162.0", { version: "161.0.1", bundleVersion: "16126.11.30" }).build === "",
+    "单字符末段（162.0 的 0）不被当作构建号",
+  );
+
+  /* ⑤ 新主判据：目录版本 vs brew 记录的已装版本（同一编号体系，可直接比） */
+  const NEWER = [
+    ["4.2.1.98", "4.2.1.9", "微信真升级"],
+    ["9.0.15,60835758", "9.0.10,60036656", "钉钉真升级"],
+    ["12.1.30313,0024.31300027", "12.1.26032,0024.21300060", "WPS 真升级"],
+    ["6012456", "5071136", "纯构建号不同版"],
+  ];
+  for (const [t, b, label] of NEWER) ok(caskVersionIsNewer(t, b) === true, `${label}：目录确实更新`, { t, b });
+
+  const NOT_NEWER = [
+    ["3.9.0,573639681", "3.9.0,573639681", "汽水音乐同版"],
+    ["1.5.2", "1.5.2", "IINA 同版"],
+    ["5071136", "5071136", "纯构建号同版"],
+  ];
+  for (const [t, b, label] of NOT_NEWER) ok(caskVersionIsNewer(t, b) === false, `${label}：不算更新`, { t, b });
+
+  /* ⑥ 主版本判据（brewMetadataStale 用）：构建号差异不算「元数据落后」 */
+  ok(caskMainIsNewer("2.191.0.55939", "2.190.0.55924") === true, "主版本真落后（2.190 → 2.191）");
+  ok(caskMainIsNewer("2.190.0.55939", "2.190.0.55924") === false, "仅构建号不同不算主版本落后");
+  ok(caskMainIsNewer("2.884", "2.883") === true, "2 段版本（2.883 → 2.884）是真更新，不当构建号");
+  ok(caskMainIsNewer("9.0.15,60835758", "9.0.10,60036656") === true, "钉钉主版本更新（15 > 10）");
+
+  /* ⑦ deepseek-harness 现场：brew 记录落后于磁盘，但不能报成可更新
+     （磁盘已是 0.3.0-rc.1、目录也是 0.3.0-rc.1，brew 记录还停在 0.2.3-alpha.2）。
+     磁盘优先的收敛规则必须把它判为已最新，否则就是一条点了必然空转的假更新。 */
+  const dshCat = parseCaskCatalog([{
+    token: "deepseek-harness", version: "0.3.0-rc.1", name: ["DeepSeek Harness"],
+    artifacts: [{ app: ["DeepSeek Harness.app"] }],
+  }]);
+  const dshBuilt = buildMacosItems({
+    apps: [{
+      path: "/Applications/DeepSeek Harness.app", bundleName: "DeepSeek Harness.app",
+      name: "DeepSeek Harness", version: "0.3.0-rc.1", bundleVersion: "0.3.0-rc.1",
+      bundleId: "com.deepseek.harness", appStore: false, system: false,
+    }],
+    brews: new Map([["deepseek-harness", "0.2.3-alpha.2"]]), outdated: new Map(),
+    catalog: dshCat, settings: {},
+  });
+  const dsh = dshBuilt.items.find((i) => i.name === "DeepSeek Harness");
+  ok(!!dsh && dsh.hasUpdate === false, "brew 记录落后但磁盘已最新 → 不报可更新（磁盘优先）", {
+    hasUpdate: dsh && dsh.hasUpdate, available: dsh && dsh.available,
+  });
 }
 
 /* ---------------- 结果 ---------------- */
