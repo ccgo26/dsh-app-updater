@@ -181,5 +181,9 @@ jobs:
           # 文件里只写 authToken，registry 用 npm 默认值（registry.npmjs.org）。
           NPMRC="$RUNNER_TEMP/.npmrc-publish"
           printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "$NPMRC"
-          trap 'rm -f "$NPMRC"' EXIT
-          NPM_CONFIG_USERCONFIG="$NPMRC" npm publish --access public
+          # 不依赖 trap：`npm publish` 失败要能带出真实退出码，同时确保临时凭据
+          # 一定被删（trap 在部分 shell 组合下会与 `set -e` 的退出路径打架）。
+          status=0
+          NPM_CONFIG_USERCONFIG="$NPMRC" npm publish --access public || status=$?
+          rm -f "$NPMRC"
+          exit $status

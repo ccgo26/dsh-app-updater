@@ -354,7 +354,13 @@ if (!HAS_RELEASING) {
      断言它**两条都在**，避免日后有人「简化」成只剩一条。 */
   ok(/secrets\.NPM_TOKEN/.test(workflow), "workflow 读取 NPM_TOKEN secret（回退通道入口）");
   ok(/NPM_CONFIG_USERCONFIG/.test(workflow), "回退通道用 NPM_CONFIG_USERCONFIG 注入，不改全局 .npmrc");
-  ok(/trap[^\n]*rm -f/.test(workflow), "临时的 .npmrc 会被删除（凭据不留在 runner 上）");
+  /* 断言的是**结果**而不是实现手段：无论用 trap 还是显式 rm，发布结束后那份
+     含 _authToken 的临时文件都必须消失。写成 `rm -f "$NPMRC"` 这种形状即可覆盖，
+     不锁死某一种写法（1.5.5 从 trap 改显式 rm 时这条就误报过一次）。 */
+  ok(
+    /rm -f "\$NPMRC"/.test(workflow) || /trap[^\n]*rm -f/.test(workflow),
+    "临时的 .npmrc 一定会被删除（凭据不留在 runner 上）",
+  );
   ok(/npm publish --access public/.test(workflow), "两条通道最终都调用同一句 npm publish");
   ok(/dsh-app-updater\.tgz/.test(releasing), "RELEASING 写明资产名 dsh-app-updater.tgz（不带版本号）");
   ok(/grep -qx 'dsh-app-updater\.tgz'/.test(workflow), "workflow 里有资产名断言（与 RELEASING 第 4 节一致）");
