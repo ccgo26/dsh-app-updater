@@ -77,6 +77,24 @@ CI 会自动完成：全部测试 → 版本一致性校验 → 建 GitHub Relea
 > 3. **不要传 `--provenance`** —— OIDC 路径下 provenance 自动生成，
 >    多传该 flag 在部分 npm 版本会因找不到 sigstore 而报错。
 
+#### 3.1.1 回退通道：secret `NPM_TOKEN`
+
+Trusted Publishing 失效时（v1.5.5：前 6 步全过，只 `npm publish` 报 `ENEEDAUTH`），
+**只能网页人工修** —— `npm trust` 会被拒：`...bypass two-factor authentication may not
+perform this action`。发版不该被它单点卡死，故走两条通道：
+
+| 顺序 | 条件 | 行为 |
+|---|---|---|
+| ① OIDC | 无 secret | OIDC 换票，provenance 自动生成 |
+| ② 回退 | 有 secret | 临时 `.npmrc` 经 `NPM_CONFIG_USERCONFIG` 注入，`trap` 删除 |
+
+```bash
+gh secret set NPM_TOKEN     # 需 GAT + Bypass 2FA + package write
+gh secret delete NPM_TOKEN  # 修好后回到纯 OIDC
+```
+
+**回退的代价**：经它发布的版本**没有 provenance**（attestations 端点返回 404）。
+
 ### 3.2 手动发布（CI 不可用时）
 
 npm 已强制发布必须过 2FA。**会话登录拿到的 token 发不了包**

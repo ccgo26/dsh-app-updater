@@ -102,6 +102,38 @@ cask 的 `available` 常带提交哈希（Microsoft Edge 的
 前半截。界面改为只显示主版本，完整串放进 `title` 悬停可查；
 **裁剪只用于展示**，判定与传给后端的值一律仍是原始串。
 
+### 修复：CI 自动发版被 npm 侧 OIDC 单点卡死 —— 加回退通道
+
+**现场**：v1.5.5 的 CI 前 6 步（测试 / 版本一致性 / 打包 / 建 GitHub Release /
+资产名断言）全部通过，只在最后一步 `npm publish` 报 `ENEEDAUTH`。
+
+排查排除了代码侧的全部嫌疑：npm 11.21.3、node 22.23.5 都满足 OIDC 的硬要求；
+`.npmrc` 没有静态凭据残留；`setup-node` 也没设 `registry-url`。
+问题在 npm 侧的 Trusted Publishing 绑定没生效 —— 而且**这条不能靠 CLI 修**：
+
+```
+$ npm trust github dsh-app-updater --file release.yml --repo ccgo26/dsh-app-updater --allow-publish
+403 … "Granular access tokens that bypass two-factor authentication may not perform this action"
+```
+
+账户级操作必须真过 2FA，持有「绕过 2FA」的 GAT 做不了
+（<https://gh.io/npm-gat-bypass2fa-deprecation>）。也就是说它只能在网页人工修。
+
+**修法**：不让发版依赖单点。`Publish to npm` 按顺序走两条通道：
+
+| 顺序 | 条件 | 行为 |
+|---|---|---|
+| ① OIDC | 没有 `NPM_TOKEN` secret | `npm publish` 靠 GitHub OIDC 换票，provenance 自动生成 |
+| ② 回退 | secret 已配置 | token 写进 `$RUNNER_TEMP` 的临时 `.npmrc`，用 `NPM_CONFIG_USERCONFIG` 注入，命令结束由 `trap` 删除 |
+
+顺带守住两条既有硬约束（`test/docs.mjs` 有断言）：仍**不设** `registry-url`
+（否则会写一行空 `_authToken` 抢在 OIDC 之前认证），也**不传** `--provenance`。
+
+**代价要说清楚**：经回退通道发布的版本**没有 provenance 证明**
+（`/-/npm/v1/attestations/dsh-app-updater@<version>` 返回 404，1.5.4 与 1.5.5 都是
+这种情况，因为二者都是手动发的基础包）。修好 Trusted Publishing 后执行
+`gh secret delete NPM_TOKEN` 即可回到纯 OIDC 路径并恢复来源可追溯。
+
 ## [1.5.4] — 2026-12-12
 
 ### 适配：DSH 0.3.x —— 安装闸门从「拒绝」变成「接受」

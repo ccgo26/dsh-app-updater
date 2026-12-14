@@ -147,8 +147,39 @@ jobs:
           grep -qx 'dsh-app-updater.tgz' /tmp/assets.txt \
             || { echo "❌ 资产名不是 dsh-app-updater.tgz"; exit 1; }
 
-      # Trusted Publishing：不需要 NODE_AUTH_TOKEN，npm 用 GitHub 的 OIDC 身份换临时凭据。
-      # 这条路径下 provenance（来源证明）**自动生成**，不用再传 --provenance ——
-      # 多传那个 flag 在部分 npm 版本里反而会因为找不到 sigstore 而报错。
+      # 发布到 npm 有两条通道，按顺序尝试：
+      #
+      #   ① Trusted Publishing（OIDC，首选）：用 GitHub 的 OIDC 身份换临时凭据，
+      #      不需要任何长期密钥，provenance 自动生成。npm 侧需在包的
+      #      Access 页配好 Trusted Publishing（用户 / 仓库 / workflow 名三者对上）。
+      #   ② 回退：仓库 secret `NPM_TOKEN`（开启 Bypass 2FA 的 Granular Access Token）。
+      #
+      # 为什么要有回退（1.5.5 的现场）：v1.5.5 的 CI 在前 6 步（测试 / 版本一致性 /
+      # 打包 / 建 Release / 资产名断言）全部通过，只在 `npm publish` 报
+      # `ENEEDAUTH` —— 而 npm 11.21.3 / node 22.23.5 满足 OIDC 的全部硬要求、
+      # `.npmrc` 里也没有静态凭据残留。那是 npm 侧 Trusted Publishing 绑定没生效，
+      # 且 `npm trust` 无法用 CLI 修（npm 拒绝「绕过 2FA 的 token」做账户级操作，
+      # 见 https://gh.io/npm-gat-bypass2fa-deprecation）。
+      # 也就是说：那条路只能人工在网页修，而发版不该被它单点卡死。
+      #
+      # 注意：**不设 `setup-node` 的 `registry-url`**（那会写一行空 _authToken，
+      # 抢在 OIDC 之前做静态认证，得到 401 而不是换票）。token 只在第 ② 步临时注入。
+      # 也不要传 `--provenance`：OIDC 路径下自动生成，多传在部分 npm 版本会因找不到
+      # sigstore 而报错。
       - name: Publish to npm
-        run: npm publish --access public
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NPM_TOKEN}" ]; then
+            echo "::notice::未配置 NPM_TOKEN，走 Trusted Publishing（OIDC）"
+            npm publish --access public
+            exit $?
+          fi
+
+          echo "::notice::使用 NPM_TOKEN 回退通道发布（secret 已配置）"
+          # 只在这一次命令内注入凭据，用完立刻删掉，不留在 workspace / 用户 home。
+          # 文件里只写 authToken，registry 用 npm 默认值（registry.npmjs.org）。
+          NPMRC="$RUNNER_TEMP/.npmrc-publish"
+          printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "$NPMRC"
+          trap 'rm -f "$NPMRC"' EXIT
+          NPM_CONFIG_USERCONFIG="$NPMRC" npm publish --access public

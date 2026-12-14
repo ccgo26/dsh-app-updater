@@ -347,6 +347,15 @@ if (!HAS_RELEASING) {
   ok(workflowRuns.includes("npm publish"), "workflow 执行 npm publish");
   ok(!/npm publish[^\n]*--provenance/.test(workflowRuns), "workflow 的 npm publish 不带 --provenance（OIDC 下自动生成）");
   ok(!/registry-url:/.test(workflowRuns), "workflow 不设 registry-url（会写入空 _authToken 抢占 OIDC）");
+  /* 1.5.5：OIDC 失效时不能让发版单点卡死。
+     v1.5.5 现场：前 6 步全过，只在 npm publish 报 ENEEDAUTH，而 npm 侧
+     Trusted Publishing 只能网页人工修（npm trust 拒绝绕过 2FA 的 token）。
+     所以 workflow 必须保留「没有 secret 走 OIDC / 有 secret 走临时 .npmrc」两条通道。
+     断言它**两条都在**，避免日后有人「简化」成只剩一条。 */
+  ok(/secrets\.NPM_TOKEN/.test(workflow), "workflow 读取 NPM_TOKEN secret（回退通道入口）");
+  ok(/NPM_CONFIG_USERCONFIG/.test(workflow), "回退通道用 NPM_CONFIG_USERCONFIG 注入，不改全局 .npmrc");
+  ok(/trap[^\n]*rm -f/.test(workflow), "临时的 .npmrc 会被删除（凭据不留在 runner 上）");
+  ok(/npm publish --access public/.test(workflow), "两条通道最终都调用同一句 npm publish");
   ok(/dsh-app-updater\.tgz/.test(releasing), "RELEASING 写明资产名 dsh-app-updater.tgz（不带版本号）");
   ok(/grep -qx 'dsh-app-updater\.tgz'/.test(workflow), "workflow 里有资产名断言（与 RELEASING 第 4 节一致）");
 }
