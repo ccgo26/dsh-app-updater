@@ -2519,6 +2519,123 @@ group("1.5.1：进度模型（下载与安装合成一条总进度）");
   ok(defaultState().update.bytesLoaded === 0 && defaultState().update.bytesTotal === 0, "state 默认带字节字段");
 }
 
+/* ---------------- 1.5.6：macOS 分支也曾漏报进度 ---------------- */
+group("1.5.6：两个平台都必须上报 phase/percent（源码断言）");
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../lib/engine.js"), "utf8");
+
+  /* ① 进度模型必须是共用的，不能再各写一套 —— 现场缺陷正是「只写在 Windows 分支内部」 */
+  ok(/function createProgressReporter\(/.test(src), "进度模型抽成共用函数 createProgressReporter");
+  ok(
+    (src.match(/createProgressReporter\(\{ ids: queue, onProgress \}\)/g) || []).length === 2,
+    "Windows 与 macOS 两个分支都建了上报器"
+  );
+  /* 内联副本必须已经清掉：常量全文件只该出现一次（在共用函数里），
+     出现两次就说明又有分支自己抄了一份。 */
+  ok(
+    (src.match(/const ITEM_DOWNLOAD_WEIGHT = 0\.45/g) || []).length === 1,
+    "ITEM_DOWNLOAD_WEIGHT 全文件只定义一次（不再被分支各抄一份）"
+  );
+
+  /* ② macOS 分支的 phase 覆盖：prepare / download / install / done 四季齐全 */
+  const macStart = src.indexOf("async function runMacosUpdates");
+  ok(macStart > 0, "找得到 runMacosUpdates", macStart);
+  const mac = src.slice(macStart);
+  ok(/phase: "prepare"/.test(mac), "macOS 起始上报 phase=prepare");
+  ok(/emitProgress\(\{ phase: "download", current: token \}\)/.test(mac), "macOS 预下载阶段上报 phase=download");
+  ok(/emitProgress\(\{ phase: "install"/.test(mac), "macOS 安装阶段上报 phase=install");
+  ok(/progress\.finishAll\(/.test(mac), "macOS 收尾走 finishAll（置 done/100%）");
+
+  /* ③ 现场缺陷的直接复现：旧写法（只发 running/total/done/current/results，不带 phase）
+        不能再出现在 macOS 分支里 —— 那正是让界面永远停在「准备中 0%」的那一行。 */
+  ok(
+    !/onProgress\(\{ running: true, total: queue\.length, done: [^}]*current: [^}]*results \}\);/.test(mac),
+    "macOS 分支不再有「不带 phase 的裸 onProgress」"
+  );
+  ok(
+    !/onProgress\(\{ running: false, total: queue\.length, done: results\.length, current: null, results, finishedAt/.test(mac),
+    "macOS 收尾不再只发 running:false（phase 会停在 prepare）"
+  );
+
+  /* ④ 预下载阶段的真实字节：brew 缓存文件轮询 */
+  ok(/resolveCaskCachePath/.test(src), "有「问 brew 要缓存路径」的函数");
+  ok(/caskCacheBytes/.test(src), "有读取缓存文件大小的函数");
+  ok(/headContentLength/.test(src), "有 HEAD 取总长度的函数");
+  ok(/\.incomplete`/.test(src) || /\$\{cachePath\}\.incomplete/.test(src), "同时认 .incomplete 与已完成的缓存文件");
+  ok(/setInterval\(/.test(mac) && /clearInterval\(/.test(mac), "下载期间轮询、结束一定清掉定时器");
+  ok(/finishItemDownload\(rawId\)/.test(mac), "预下载结束（成败）都把下载权重走满");
+
+  /* ⑤ 「总字节未知就不猜」：拿不到 Content-Length 时不推进百分比 */
+  ok(/if \(total > 0\) st\.dl = Math\.min\(1, loaded \/ total\);/.test(src), "总字节未知时不拿 0 冒充分母");
+  /* ⑤b HEAD 必须校验状态码：bilibili 的 cask URL 对 HEAD 回 403 + 238 字节错误页，
+        照抄 Content-Length 会算出 80547463%。只有 2xx 才采信长度。 */
+  ok(/__STATUS__/.test(src), "HEAD 把 HTTP 状态码一起取回来");
+  ok(/status >= 200 && status < 300/.test(src), "只有 2xx 才采信 Content-Length");
+
+  /* ⑥ 收尾一定显式 100%，不靠浮点累加 */
+  ok(/percent: 100/.test(src), "finishAll 显式置 100%");
+  ok(/st\.inst = 1/.test(src), "安装结束（无论成败）把安装权重走满");
+}
+
+group("1.5.6：进度状态机跑一遍（行为断言，不只是 grep）");
+{
+  /* 上面那组是源码断言，只能证明「代码长成这样」；这组真的驱动一遍，
+     证明「跑起来数字是对的」—— 现场缺陷的判据是界面恒为 0%，必须用行为驳倒它。 */
+  const { createProgressReporter } = await import("../lib/engine.js");
+  const ids = ["brew:firefox", "brew:wechat", "brew:bilibili", "macapp:x"];
+  const out = [];
+  const p = createProgressReporter({ ids, onProgress: (patch) => out.push(patch) });
+
+  p.emitProgress({ phase: "prepare", current: null });
+  /** 复刻 macOS 预下载：几条并发下载各自推进字节，然后全部结束 */
+  p.reportItemBytes("brew:firefox", 50, 100);
+  p.reportItemBytes("brew:wechat", 25, 100);
+  p.finishItemDownload("brew:firefox");
+  p.finishItemDownload("brew:wechat");
+  p.finishItemDownload("brew:bilibili");
+  p.emitProgress({ phase: "download", current: "brew:bilibili" });
+  for (const id of ids) {
+    p.beginInstall(id);
+    p.emitProgress({ phase: "install", current: id });
+    p.finishInstall(id);
+  }
+  p.finishAll({ done: ids.length });
+
+  /* ① 四个阶段都出现过 —— 旧实现 macOS 只有前一个（而且从不带 phase） */
+  const phases = [...new Set(out.map((o) => o.phase))];
+  ok(phases.join(",") === "prepare,download,install,done", "阶段序列 prepare→download→install→done", phases.join(","));
+
+  /* ② 下载阶段进度真的在动：这是对「恒为 0%」最直接的反证 */
+  const dlPercents = out.filter((o) => o.phase === "download").map((o) => o.percent);
+  ok(dlPercents.length > 1, "下载阶段有多次上报（不是一次性跳变）", dlPercents.length);
+  ok(dlPercents.some((v) => v > 0 && v < 45), "下载进行中百分比落在 (0,45)，不是恒 0", dlPercents.join(","));
+
+  /* ③ 百分比单调不减，且始终在 [0,100] —— 进度条回退会被当成 bug */
+  let prev = -1;
+  const monotonic = out.every((o) => {
+    const good = o.percent >= prev && o.percent >= 0 && o.percent <= 100;
+    prev = o.percent;
+    return good;
+  });
+  ok(monotonic, "百分比单调不减且不越界", out.map((o) => o.percent).join(","));
+
+  /* ④ 收尾必须是 done/100%/running=false：否则界面永远停在「准备中」 */
+  const last = out[out.length - 1];
+  ok(last.phase === "done" && last.percent === 100 && last.running === false, "收尾是 done / 100% / 不再运行", last);
+
+  /* ⑤ 全部下载都没给总字节时也不能卡在 0：finishItemDownload 会把下载权重走满 */
+  /* 总字节未知（chunked / HEAD 回 403）时：下载中不推进百分比（不猜分母），
+     但该项结束时 finishItemDownload 把下载权重走满，随后的一次 emit 必须让进度前进。
+     真实 macOS 预下载正是这个顺序：轮询 → fetch 结束 → finishItemDownload → emitProgress。 */
+  const out2 = [];
+  const p2 = createProgressReporter({ ids: ["a", "b"], onProgress: (patch) => out2.push(patch) });
+  p2.reportItemBytes("a", 12345, 0);
+  ok(out2.every((o) => o.percent === 0), "总字节未知时下载中不推进百分比（不拿 0 当分母）", out2.map((o) => o.percent).join(","));
+  p2.finishItemDownload("a");
+  p2.emitProgress({ phase: "download", current: null });
+  ok(out2[out2.length - 1].percent > 0, "该项结束后进度前进（不是永远 0%）", out2.map((o) => o.percent).join(","));
+}
+
 /* ---------------- 1.5.2：mas（Mac App Store CLI） ---------------- */
 group("1.5.2 mas：解析与判定");
 /* 真实 mas 7.0.0 的 --json 输出是 NDJSON（每行一个对象），不是数组 ——

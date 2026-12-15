@@ -1,5 +1,102 @@
 # 更新日志
 
+## [1.5.6] — 2026-12-15
+
+### 修复：macOS 上点「全部更新」后，界面永远停在「准备中 0%」
+
+**现场**（macOS 27 / Apple Silicon / Homebrew 7.0.21）：设置 → 应用更新点
+「全部更新」，12 个应用，界面从第 1 分钟到第 11 分钟一直是
+
+```
+[准备中]  0/12  正在准备…  0%
+```
+
+用户看到的是「卡死了」。但查下去，`state.json` 里这个任务其实是
+`running: true`、`startedAt` 是 11 分钟前、`results` 一条都没有；
+而 `~/Library/Caches/Homebrew/downloads/*.incomplete` 一直在长大
+（Firefox 从 131 MB 涨到 149 MB，腾讯会议的包已经下完）。
+**后台在正常干活，是进度没人报。**
+
+等它跑完再回头看，更能说明问题：
+
+```json
+{"running": false, "total": 12, "done": 12, "phase": "prepare", "percent": 0}
+```
+
+12 个应用全部处理完（10 个成功、2 个如实报错），进度字段却还是
+`prepare / 0` —— 从按下按钮到任务结束，这两个值**一次都没有被写过**。
+
+**根因**：1.5.1 那套「下载 45% + 安装 55%」的加权进度模型，被写在了
+`runUpdates` 的 **Windows 分支内部**，macOS 分支走了完全独立的一条路：
+
+```js
+// lib/engine.js 的 runMacosUpdates，旧实现全程只有这一种上报
+onProgress({ running: true, total: queue.length, done: index - 1, current: token });
+```
+
+一个 `phase` 都不带、一个 `percent` 都不带。而 `store.state.update` 在
+`startUpdate` 里被初始化成 `phase: "prepare" / percent: 0`，此后**再没有人覆盖它**。
+界面照着这两个字段渲染徽标与百分比，于是永远显示「准备中 0%」。
+`done` 也只在安装阶段才涨，而预下载（实测占总时长八成以上）连 `done` 都不动。
+
+**改法**
+
+- **把进度模型提到两个分支之外**（`createProgressReporter`），Windows 与
+  macOS 共用一份。分支里再也不能各写一套 —— 这次缺陷就是这么来的。
+  新增断言直接钉住「整个文件只允许出现一次 `ITEM_DOWNLOAD_WEIGHT`」。
+- **macOS 预下载接入真实字节进度**。`brew fetch` 不吐字节数，但它把数据写进
+  一个路径可算的缓存文件（`brew --cache --cask <token>`），下载中是同名
+  `.incomplete`。实测缓存名正是 `sha256(url)--<basename>`：
+
+  ```
+  printf '%s' '<cask url>' | shasum -a 256
+  → d2666caee40a59055e3653399a4aecb3d4e14d14e826d628ae67adf5bf0744c2
+  brew --cache --cask firefox
+  → …/d2666caee40a59055e3653399a4aecb3d4e14d14e826d628ae67adf5bf0744c2--Firefox 162.0.dmg
+  ```
+
+  所以每秒读一次文件大小即可，不必自己算哈希。总长度用一次 HEAD 取
+  `Content-Length`，给百分比当分母。
+- **macOS 安装阶段**全部改走 `beginInstall` / `finishInstall`，每个分支
+  （mas / pkg 直装 / brew upgrade / 各类跳过）都带上 `phase: "install"`
+  与 `installIndex`，副行能显示「第 N / M 个」。收尾走 `finishAll`，
+  显式置 `done` / `100%`。
+- **下载失败项也把下载权重走满**，否则总进度永远停在 97% 之类的位置。
+
+**过程中发现并修掉的两个自身缺陷**
+
+1. **HEAD 的 403 错误页被当成包大小。** 第一版直接采信 `Content-Length`，
+   而 bilibili 的 cask URL 对 HEAD 回 `403` + 238 字节 HTML，于是
+   「已下载 191 MB / 总长 238 字节」算出 **80547463%**。改为把 HTTP 状态码
+   一起取回、**只有 2xx 才采信长度**；非 2xx 一律当「未知」，退回
+   「只报已下载字节、不推进百分比」。
+2. **总字节未知时不能拿 0 当分母。** postman 的下载地址是 chunked 传输、
+   压根没有 `Content-Length`（实测 HEAD 200 但无该头）。旧写法会把
+   `dl` 直接算成 0 或 1，进度条要么不动要么瞬间跳满。改为
+   `if (total > 0)` 才更新比例，未知时保持已有进度、只报字节。
+
+**验证**
+
+- 实机跑过三个真实 cask：`firefox` / `wechat` / `anydesk` 的
+  「缓存文件大小」与 HEAD 取到的总长**逐字节相等**（168943932 / 523594295 /
+  26894345）；`bilibili`（HEAD 403）与 `postman`（chunked）正确降级为「总长未知」。
+- 新增行为断言：真的驱动一遍状态机，断言阶段序列是
+  `prepare → download → install → done`、百分比单调不减且落在 `[0,100]`、
+  下载进行中会落在 `(0,45)` 区间（**直接反证「恒为 0%」**）、
+  收尾是 `done / 100% / running:false`。
+- 两条回归断言都做过「把代码改回缺陷写法，确认测试会红」的反向验证：
+  退回裸 `onProgress` → 「macOS 起始上报 phase=prepare」红；
+  在分支里插回一份 `ITEM_DOWNLOAD_WEIGHT` → 「只定义一次」红。
+
+### 兼容性
+
+- `state.update` 的字段语义不变（`phase / percent / bytesLoaded / bytesTotal /
+  speedBps / installIndex` 都还是老名字），老前端无需改动。
+- 本轮改的是**上报**，不改任何「装了什么、成没成功」的判定：
+  macOS 的复核逻辑（`evaluateMacosUpdate`）、pkg 直装的 sha256 校验、
+  mas 的升级路径都原样未动。
+- `createProgressReporter` 已导出，供测试驱动；生产路径仍只在两个分支内部调用。
+
 ## [1.5.5] — 2026-12-14
 
 ### 修复：「检测中…」之后检测不到可用更新 —— 带逗号的 cask 版本被切短主版本
