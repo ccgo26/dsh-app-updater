@@ -1,5 +1,33 @@
 # 更新日志
 
+## [1.5.7] — 2026-12-27
+
+### 适配：DSH 0.4.x —— 安装闸门从「拒绝」变成「接受」
+
+**现场**：本机 DSH 桌面端已升级到 `0.4.0-rc.1`（npm `@deepseek-ai/dsh` 的 `next` tag），
+profile 里的 `dsh-app-updater@1.5.6` 在 `list_bundles` 中报 `incompatible-version`：
+`engines.dsh` 是 `>=0.1.5-rc.1 <0.2.0-0 || >=0.2.0-rc.2 <0.4.0-0`，
+上界 `<0.4.0-0` 把 `0.4.0-rc.1` 也拦在门外。
+
+**修法**：把 0.2+ 子句的上界从 `<0.4.0-0` 放到 `<0.5.0-0`，覆盖 `0.4.0-alpha.x`、
+`0.4.0-rc.1` 及后续 `0.4.x`；下界与 0.1/0.2 两条旧版本线不动。
+逐条核对安装版 `docs/upgrade-guide` 从 `v0.3.0-rc.1` 到 `v0.4.0-alpha.3` 的全部条目，
+并直接读了 `0.4.0-rc.1` 的宿主与客户端源码；本插件依赖的三条面都还在：
+
+| 依赖面 | 0.4.0-rc.1 状态 |
+|---|---|
+| `ctx.inject(["webServer"])` + `webServer.register` | 保留；`WebRoute` 的 `auth` 与 `handler(req, res, peer)` 签名不变（`dsh-host-webserver/src/index.ts`） |
+| `connection.admit(request)` 准入 | 保留（`dsh-client-connection/src/rpc-host.ts`） |
+| 客户端 `settings.section` slot | 保留（`dsh-client-ui-settings/client/contract/slots.ts`） |
+
+另：`package.json` 的 `dsh.client.inject` 仍列着 `@deepseek-ai/dsh-client-runtime`（该包止步于
+`0.1.1-rc.2`，0.4.0 安装包里已没有它）；客户端加载器对不在图里的 `inject` 项直接跳过
+（`dsh-client-modules/src/client/system.ts`），不影响加载，本次不动清单。
+
+**测试**：`test/contract.mjs` 的版本线断言加入 `0.4.0-alpha.1`、`0.4.0-alpha.3`、`0.4.0-rc.1`、
+`0.4.0`、`0.4.5`；原来「必须拦住 0.4.0-rc.1」的断言改为拦住下一条未适配主线 `0.5.0-rc.1`。
+`npm test` 五套与 `npm run release:check` 全绿。
+
 ## [1.5.6] — 2026-12-15
 
 ### 修复：macOS 上点「全部更新」后，界面永远停在「准备中 0%」
